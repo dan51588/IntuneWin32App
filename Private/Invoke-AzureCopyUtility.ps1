@@ -1,119 +1,127 @@
 function Invoke-AzureCopyUtility {
     <#
     .SYNOPSIS
-        Upload and commit .intunewin file into Azure Storage blob container.
-
-    .DESCRIPTION
-        Upload and commit .intunewin file into Azure Storage blob container.
-
-    .PARAMETER StorageUri
-        Specify the Storage Account Uri.
-
-    .PARAMETER FilePath
-        Specify the path to the file for upload.
-
-    .PARAMETER Resource
-        Specify the Storage Account files Uri for renewal if process takes a long time.
-
-
-    .NOTES
-        Author:      Nickolaj Andersen
-        Contact:     @NickolajA
-        Created:     2022-10-02
-        Updated:     2023-01-20
-
-        Version history:
-        1.0.0 - (2022-10-02) Function created
-        1.0.1 - (2023-01-20) Added parameter switch to support scenario explained in issue #64
-    #>    
+        Upload an encrypted content file using AzCopy.
+    #>
     param(
-        [parameter(Mandatory = $true, HelpMessage = "Specify the Storage Account Uri.")]
+        [parameter(Mandatory = $true)]
         [ValidateNotNullOrEmpty()]
         [string]$StorageUri,
 
-        [parameter(Mandatory = $true, HelpMessage = "Specify the path to the file for upload.")]
+        [parameter(Mandatory = $true)]
         [ValidateNotNullOrEmpty()]
         [string]$FilePath,
 
-        [parameter(Mandatory = $true, HelpMessage = "Specify the Storage Account files Uri for renewal if process takes a long time.")]
+        [parameter(Mandatory = $true)]
         [ValidateNotNullOrEmpty()]
         [string]$Resource,
 
-        [parameter(Mandatory = $true, HelpMessage = "Specify the Storage Account files Uri for renewal if process takes a long time.")]
-        [ValidateNotNullOrEmpty()]
+        [parameter(Mandatory = $true)]
         [ValidateSet("Hidden", "NoNewWindow")]
         [string]$WindowStyle
     )
-    Process {
-        # Download URL for AzCopy.exe
-        $DownloadURL = "https://aka.ms/downloadazcopy-v10-windows"
 
-        # Start the timer for SAS URI renewal
-        $SASRenewalTimer = [System.Diagnostics.Stopwatch]::StartNew()
-
-        # Construct expected path to AzCopy utility
-        $AzCopyPath = Resolve-Path -Path (Join-Path -Path $env:TEMP -ChildPath "AzCopy\azcopy_windows_amd64*") -ErrorAction "SilentlyContinue" | Select-Object -ExpandProperty "Path"
-
-        if ($AzCopyPath -eq $null) {
+    $Timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $RenewalTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    $Process = $null
+    $OutputPath = $null
+    $ErrorPath = $null
+    $Diagnostic = "AzCopyDiagnostics; status=Unknown; category=StartFailed"
+    try {
+        $AzCopyDirectory = Resolve-Path -Path (Join-Path $env:TEMP "AzCopy\azcopy_windows_amd64*") -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path
+        if (-not $AzCopyDirectory) {
+            Invoke-WebRequest -Uri "https://aka.ms/downloadazcopy-v10-windows" -OutFile (Join-Path $env:TEMP "AzCopy.zip") -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
+            Expand-Archive -Path (Join-Path $env:TEMP "AzCopy.zip") -DestinationPath (Join-Path $env:TEMP "AzCopy") -ErrorAction Stop
+            $AzCopyDirectory = Resolve-Path -Path (Join-Path $env:TEMP "AzCopy\azcopy_windows_amd64*") -ErrorAction Stop | Select-Object -First 1 -ExpandProperty Path
+        }
+        $AzCopyPath = Join-Path $AzCopyDirectory "AzCopy.exe"
+        $OutputPath = [System.IO.Path]::GetTempFileName()
+        $ErrorPath = [System.IO.Path]::GetTempFileName()
+        $StartArgs = @{
+            FilePath = $AzCopyPath
+            ArgumentList = "cp `"$FilePath`" `"$StorageUri`" --output-type json --output-level essential"
+            PassThru = $true
+            RedirectStandardOutput = $OutputPath
+            RedirectStandardError = $ErrorPath
+            ErrorAction = "Stop"
+        }
+        if ($WindowStyle -eq "Hidden") { $StartArgs.WindowStyle = "Hidden" }
+        else { $StartArgs.NoNewWindow = $true }
+        $Process = Start-Process @StartArgs
+        $Diagnostic = "AzCopyDiagnostics; status=Unknown; category=ProcessError"
+        $null = $Process.Handle
+        while (-not $Process.HasExited) {
+            if ($Timer.Elapsed.TotalHours -ge 24) {
+                $Diagnostic = "AzCopyDiagnostics; status=Failed; category=Timeout"
+                throw $Diagnostic
+            }
+            if ($RenewalTimer.ElapsedMilliseconds -ge 450000) {
+                $Diagnostic = "AzCopyDiagnostics; status=Failed; category=RenewalFailed"
+                $null = Invoke-AzureStorageBlobUploadRenew -Resource $Resource -ErrorAction Stop
+                $RenewalTimer.Restart()
+                $Diagnostic = "AzCopyDiagnostics; status=Unknown; category=ProcessError"
+            }
+            Start-Sleep -Seconds 2
+            $Process.Refresh()
+        }
+        if (-not $Process.WaitForExit(10000)) { throw $Diagnostic }
+        $ExitCode = $Process.ExitCode
+        if ($null -eq $ExitCode) { throw $Diagnostic }
+        $Summary = $null
+        foreach ($Line in [System.IO.File]::ReadLines($OutputPath)) {
             try {
-                # Download AzCopy.exe if not present in context temporary folder
-                Write-Verbose -Message "Unable to detect AzCopy.exe in specified location, attempting to download to: $($env:TEMP)"
-                Start-DownloadFile -URL $DownloadURL -Path $env:TEMP -Name "AzCopy.zip" -ErrorAction "Stop"
-
-                try {
-                    # Expand downloaded zip archive
-                    $AzCopyExtractedPath = (Join-Path -Path $env:TEMP -ChildPath "AzCopy")
-                    Expand-Archive -Path (Join-Path -Path $env:TEMP -ChildPath "AzCopy.zip") -DestinationPath $AzCopyExtractedPath -ErrorAction "Stop"
-                }
-                catch [System.Exception] {
-                    throw "$($MyInvocation.MyCommand): Failed to extract AzCopy.exe with error message: $($_.Exception.Message)"
+                $Record = ConvertFrom-Json -InputObject $Line -ErrorAction Stop
+                if ($Record.MessageType -eq "EndOfJob") {
+                    $Summary = ConvertFrom-Json -InputObject $Record.MessageContent -ErrorAction Stop
                 }
             }
-            catch [System.Exception] {
-                throw "$($MyInvocation.MyCommand): Failed to download AzCopy.exe from '$($DownloadURL)' with error message: $($_.Exception.Message)"
+            catch { continue }
+        }
+        $Fields = @("exitCode=$ExitCode")
+        $Counts = @{}
+        foreach ($Pair in @(@("total", "TotalTransfers"), @("completed", "TransfersCompleted"), @("failed", "TransfersFailed"), @("skipped", "TransfersSkipped"))) {
+            $Value = [long]0
+            if ($null -ne $Summary -and [long]::TryParse([string]$Summary.($Pair[1]), [ref]$Value) -and $Value -ge 0) {
+                $Counts[$Pair[0]] = $Value
             }
         }
-
-        # Attempt to resolve path to AzCopy.exe in extracted content
-        $AzCopyPath = Join-Path -Path (Resolve-Path -Path (Join-Path -Path $env:TEMP -ChildPath "AzCopy\azcopy_windows_amd64*") | Select-Object -ExpandProperty "Path") -ChildPath "AzCopy.exe"
-        if ($null -ne $AzCopyPath) {
-            try {
-                # Initiate transfer of content depending on window style parameter
-                switch ($WindowStyle) {
-                    "Hidden" {
-                        $TransferOperation = Start-Process -FilePath $AzCopyPath -ArgumentList "cp `"$($FilePath)`" `"$($StorageUri)`" --output-type `"json`"" -PassThru -WindowStyle "Hidden" -ErrorAction "Stop"
-                    }
-                    "NoNewWindow" {
-                        $TransferOperation = Start-Process -FilePath $AzCopyPath -ArgumentList "cp `"$($FilePath)`" `"$($StorageUri)`" --output-type `"json`"" -PassThru -NoNewWindow -ErrorAction "Stop"
-                    }
-                }
-
-                do {
-                    # Wait for 10 seconds until next loop conditional statement check occurs
-                    Start-Sleep -Seconds 10
-
-                    # Ensure the SAS Uri is renewed
-                    if ($SASRenewalTimer.ElapsedMilliseconds -ge 450000) {
-                        Write-Verbose -Message "SAS Uri renewal is required, attempting to renew"
-                        $RenewedSASUri = Invoke-AzureStorageBlobUploadRenew -Resource $Resource
-                        $SASRenewalTimer.Restart()
-                    }
-                }
-                until ($TransferOperation.HasExited -eq $true)
-            }
-            catch [System.Exception] {
-                throw "$($MyInvocation.MyCommand): AzCopy.exe file transfer failed. Error message: $($_.Exception.Message)"
-            }
-            finally {
-                Write-Verbose -Message "AzCopy.exe file transfer completed"
-            }
+        $Succeeded = $ExitCode -eq 0 -and $Summary.JobStatus -eq "Completed" -and
+            $Counts.Count -eq 4 -and $Counts.total -gt 0 -and
+            $Counts.completed -eq $Counts.total -and $Counts.failed -eq 0 -and $Counts.skipped -eq 0
+        $Status = if ($Succeeded) { "Success" } else { "Failed" }
+        $Category = if ($Succeeded) { "None" } elseif ($ExitCode -ne 0) { "ExitCode" } else { "Incomplete" }
+        $Fields += "status=$Status"
+        foreach ($Name in @("total", "completed", "failed", "skipped")) {
+            if ($Counts.ContainsKey($Name)) { $Fields += "$Name=$($Counts[$Name])" }
         }
-        else {
-            throw "$($MyInvocation.MyCommand): AzCopy.exe could not be found, this transfer method cannot be used"
-        }
+        $Fields += "category=$Category"
+        $Diagnostic = "AzCopyDiagnostics; " + ($Fields -join "; ")
+        Write-Verbose -Message $Diagnostic
+        if (-not $Succeeded) { throw $Diagnostic }
     }
-    End {
-        # Stop timer
-        $SASRenewalTimer.Stop()
+    catch {
+        if ($_.Exception.Message -ne $Diagnostic) { Write-Verbose -Message $Diagnostic }
+        throw $Diagnostic
+    }
+    finally {
+        try {
+            if ($null -ne $Process) {
+                if (-not $Process.HasExited) {
+                    $Process.Kill()
+                    if (-not $Process.WaitForExit(10000)) { throw "Process did not exit" }
+                }
+                $Process.Dispose()
+            }
+            foreach ($Path in @($OutputPath, $ErrorPath)) {
+                if ($Path -and (Test-Path -LiteralPath $Path)) { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop }
+            }
+        }
+        catch {
+            throw "AzCopyDiagnostics; status=Unknown; category=ProcessError"
+        }
+        finally {
+            $Timer.Stop()
+            $RenewalTimer.Stop()
+        }
     }
 }

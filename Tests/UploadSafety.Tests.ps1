@@ -1,0 +1,238 @@
+$Root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $Root "Private\Invoke-AzureCopyUtility.ps1")
+. (Join-Path $Root "Private\Get-IntuneWin32AppContentFailure.ps1")
+. (Join-Path $Root "Private\Wait-IntuneWin32AppFileProcessing.ps1")
+. (Join-Path $Root "Private\Invoke-AzureStorageBlobUploadRenew.ps1")
+. (Join-Path $Root "Private\Invoke-AzureStorageBlobUpload.ps1")
+. (Join-Path $Root "Private\Invoke-AzureStorageBlobUploadChunk.ps1")
+. (Join-Path $Root "Private\Invoke-AzureStorageBlobUploadFinalize.ps1")
+. (Join-Path $Root "Private\Invoke-MSGraphOperation.ps1")
+. (Join-Path $Root "Private\Test-AuthenticationState.ps1")
+. (Join-Path $Root "Private\New-IntuneWin32AppBody.ps1")
+. (Join-Path $Root "Private\Get-IntuneWin32AppDefaultReturnCode.ps1")
+. (Join-Path $Root "Public\Get-IntuneWin32AppMetaData.ps1")
+. (Join-Path $Root "Private\Expand-IntuneWin32AppCompressedFile.ps1")
+. (Join-Path $Root "Public\Add-IntuneWin32App.ps1")
+. (Join-Path $Root "Public\Update-IntuneWin32AppPackageFile.ps1")
+
+Describe "AzCopy transfer verification" {
+    BeforeEach {
+        $script:OldTemp = $env:TEMP
+        $env:TEMP = $TestDrive
+        New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive "AzCopy\azcopy_windows_amd64_test") | Out-Null
+        $script:ExitCode = 0
+        $script:Summary = '{"JobStatus":"Completed","TotalTransfers":"1","TransfersCompleted":"1","TransfersFailed":"0","TransfersSkipped":"0"}'
+        Mock Start-Process {
+            $Record = @{ MessageType = "EndOfJob"; MessageContent = $script:Summary } | ConvertTo-Json -Compress
+            [System.IO.File]::WriteAllText($RedirectStandardOutput, $Record)
+            [System.IO.File]::WriteAllText($RedirectStandardError, "https://example.invalid/?sig=secret")
+            $Result = [pscustomobject]@{ HasExited = $true; ExitCode = $script:ExitCode }
+            $Result | Add-Member ScriptMethod WaitForExit { param($Timeout) return $true }
+            $Result | Add-Member ScriptMethod Dispose {}
+            return $Result
+        }
+
+    }
+    AfterEach { $env:TEMP = $script:OldTemp }
+
+    It "accepts a complete successful transfer and emits only safe diagnostics" {
+        $Output = @(Invoke-AzureCopyUtility -StorageUri "https://example.invalid/?sig=secret" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden -Verbose 4>&1)
+        $Output.Count | Should Be 1
+        $Output[0].Message | Should Be "AzCopyDiagnostics; exitCode=0; status=Success; total=1; completed=1; failed=0; skipped=0; category=None"
+        ($Output | Out-String) | Should Not Match "secret"
+    }
+
+    It "rejects a nonzero exit without exposing output" {
+        $script:ExitCode = 7
+        $script:Summary = '{"JobStatus":"Failed","TotalTransfers":1,"TransfersCompleted":0,"TransfersFailed":1,"TransfersSkipped":0,"details":"sig=secret"}'
+        $Message = try { Invoke-AzureCopyUtility -StorageUri "https://example.invalid/?sig=secret" -FilePath "test.bin" -Resource "resource" -WindowStyle NoNewWindow } catch { $_.Exception.Message }
+        $Message | Should Be "AzCopyDiagnostics; exitCode=7; status=Failed; total=1; completed=0; failed=1; skipped=0; category=ExitCode"
+        $Message | Should Not Match "secret"
+    }
+
+    It "rejects zero exit with skipped transfers" {
+        $script:Summary = '{"JobStatus":"Completed","TotalTransfers":1,"TransfersCompleted":0,"TransfersFailed":0,"TransfersSkipped":1}'
+        $Message = try { Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
+        $Message | Should Match "category=Incomplete"
+    }
+
+    It "rejects missing or malformed summaries" {
+        $script:Summary = "sig=secret"
+        $Message = try { Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
+        $Message | Should Be "AzCopyDiagnostics; exitCode=0; status=Failed; category=Incomplete"
+        $Message | Should Not Match "secret"
+    }
+
+    It "sanitizes process start errors" {
+        Mock Start-Process { throw "sig=secret" }
+        $Message = try { Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
+        $Message | Should Be "AzCopyDiagnostics; status=Unknown; category=StartFailed"
+    }
+
+}
+
+Describe "Intune content processing" {
+    $script:Resource = "deviceAppManagement/mobileApps/11111111-1111-1111-1111-111111111111/microsoft.graph.win32LobApp/contentVersions/12/files/22222222-2222-2222-2222-222222222222"
+    It "returns only on the requested success state" {
+        Mock Invoke-MSGraphOperation { [pscustomobject]@{ uploadState = "commitFileSuccess" } }
+        (Wait-IntuneWin32AppFileProcessing -Stage CommitFile -Resource $script:Resource).uploadState | Should Be "commitFileSuccess"
+    }
+    It "returns safe IDs and state for commit failure" {
+        Mock Invoke-MSGraphOperation { [pscustomobject]@{ uploadState = "commitFileFailed"; azureStorageUri = "sig=secret" } }
+        $Message = try { Wait-IntuneWin32AppFileProcessing -Stage CommitFile -Resource $script:Resource } catch { $_.Exception.Message }
+        $Message | Should Be "IntuneContentFailure; appId=11111111-1111-1111-1111-111111111111; contentVersionId=12; fileId=22222222-2222-2222-2222-222222222222; uploadState=commitFileFailed; reason=ServiceFailed"
+    }
+    It "rejects unknown states instead of polling forever" {
+        Mock Invoke-MSGraphOperation { [pscustomobject]@{ uploadState = "sig=secret" } }
+        $Message = try { Wait-IntuneWin32AppFileProcessing -Stage CommitFile -Resource $script:Resource } catch { $_.Exception.Message }
+        $Message | Should Match "reason=UnexpectedState"
+        $Message | Should Not Match "secret"
+    }
+    It "normalizes the renewal resource once" {
+        Mock Invoke-MSGraphOperation {
+            if ($Get) { [pscustomobject]@{ uploadState = "azureStorageUriRenewalSuccess"; azureStorageUri = "renewed" } }
+        }
+        Invoke-AzureStorageBlobUploadRenew -Resource $script:Resource | Should Be "renewed"
+        Assert-MockCalled Invoke-MSGraphOperation -Times 1 -ParameterFilter { $Post -and $Resource -eq "$($script:Resource)/renewUpload" }
+        Assert-MockCalled Invoke-MSGraphOperation -Times 1 -ParameterFilter { $Get -and $Resource -eq $script:Resource }
+    }
+}
+
+Describe "Public content commit gates" {
+    BeforeEach {
+        $script:AppId = "11111111-1111-1111-1111-111111111111"
+        $script:FileId = "22222222-2222-2222-2222-222222222222"
+        $script:Package = Join-Path $TestDrive "package.intunewin"
+        Set-Content -Path $script:Package -Value "package"
+        $script:Expanded = Join-Path $TestDrive "expanded\content.bin"
+        New-Item -ItemType Directory -Force -Path (Split-Path $script:Expanded) | Out-Null
+        Set-Content -Path $script:Expanded -Value "content"
+        Mock Test-AuthenticationState { $true }
+        Mock Get-IntuneWin32AppMetaData {
+            [pscustomobject]@{ ApplicationInfo = [pscustomobject]@{
+                FileName = "content.bin"; SetupFile = "setup.exe"; UnencryptedContentSize = 104857600
+                EncryptionInfo = [pscustomobject]@{}
+            } }
+        }
+
+        Mock Expand-IntuneWin32AppCompressedFile { $script:Expanded }
+        Mock New-IntuneWin32AppBody { [ordered]@{} }
+        Mock Get-IntuneWin32AppDefaultReturnCode { @() }
+        Mock Invoke-MSGraphOperation {
+            if ($Resource -eq "deviceAppManagement/mobileApps" -and $Post) { return [pscustomobject]@{ id = $script:AppId; '@odata.type' = '#microsoft.graph.win32LobApp' } }
+            if ($Resource -match '/contentVersions$') { return [pscustomobject]@{ id = '12' } }
+            if ($Resource -match '/files$') { return [pscustomobject]@{ id = $script:FileId } }
+            if ($Resource -eq "deviceAppManagement/mobileApps/$($script:AppId)" -and $Get) { return [pscustomobject]@{ id = $script:AppId } }
+        }
+        Mock Wait-IntuneWin32AppFileProcessing {
+            if ($Stage -eq 'AzureStorageUriRequest') { return [pscustomobject]@{ uploadState = 'azureStorageUriRequestSuccess'; azureStorageUri = 'uri' } }
+            return [pscustomobject]@{ uploadState = 'commitFileSuccess' }
+        }
+        Mock Invoke-AzureStorageBlobUpload {}
+        Mock Invoke-AzureCopyUtility {}
+    }
+
+    It "does not fall back or commit when AzCopy fails" {
+        Mock Invoke-AzureCopyUtility { throw 'AzCopyDiagnostics; exitCode=7; status=Failed; category=ExitCode' }
+        $args = @{ FilePath = $script:Package; DisplayName = 'app'; Description = 'app'; Publisher = 'app'; InstallCommandLine = 'install'; UninstallCommandLine = 'uninstall'; InstallExperience = 'system'; RestartBehavior = 'suppress'; DetectionRule = @([ordered]@{ test = 'value' }); UseAzCopy = $true }
+        $Message = try { Add-IntuneWin32App @args } catch { $_.Exception.Message }
+        $Message | Should Match 'reason=TransferFailed; AzCopyDiagnostics; exitCode=7'
+        Assert-MockCalled Invoke-AzureStorageBlobUpload -Times 0 -Scope It
+        Assert-MockCalled Invoke-MSGraphOperation -Times 0 -Scope It -ParameterFilter { $Post -and $Resource -match '/commit$' }
+        Test-Path $script:Expanded | Should Be $false
+    }
+
+    It "does not patch the content version after commit processing fails" {
+        Mock Wait-IntuneWin32AppFileProcessing {
+            if ($Stage -eq 'AzureStorageUriRequest') { return [pscustomobject]@{ azureStorageUri = 'uri' } }
+            throw (Get-IntuneWin32AppContentFailure -Resource $Resource -State 'commitFileFailed' -Reason 'ServiceFailed')
+        }
+        $Message = try { Update-IntuneWin32AppPackageFile -ID $script:AppId -FilePath $script:Package } catch { $_.Exception.Message }
+        $Message | Should Match 'uploadState=commitFileFailed'
+        Assert-MockCalled Invoke-MSGraphOperation -Times 0 -Scope It -ParameterFilter { $Patch }
+        Test-Path $script:Expanded | Should Be $false
+    }
+
+    It "does not commit when the native upload fails" {
+        Mock Invoke-AzureStorageBlobUpload { throw 'sig=secret' }
+        $Message = try { Update-IntuneWin32AppPackageFile -ID $script:AppId -FilePath $script:Package } catch { $_.Exception.Message }
+        $Message | Should Match 'reason=TransferFailed'
+        $Message | Should Not Match 'secret'
+        Assert-MockCalled Invoke-MSGraphOperation -Times 0 -Scope It -ParameterFilter { $Post -and $Resource -match '/commit$' }
+    }
+
+    It "sanitizes a failed commit request and does not patch" {
+        Mock Invoke-MSGraphOperation {
+            if ($Resource -match '/commit$') { throw 'sig=secret encryptionKey=secret' }
+            if ($Resource -match '/contentVersions$') { return [pscustomobject]@{ id = '12' } }
+            if ($Resource -match '/files$') { return [pscustomobject]@{ id = $script:FileId } }
+            if ($Resource -eq "deviceAppManagement/mobileApps/$($script:AppId)" -and $Get) { return [pscustomobject]@{ id = $script:AppId } }
+        }
+        $Message = try { Update-IntuneWin32AppPackageFile -ID $script:AppId -FilePath $script:Package } catch { $_.Exception.Message }
+        $Message | Should Match 'reason=CommitRequestFailed'
+        $Message | Should Not Match 'secret'
+        Assert-MockCalled Invoke-MSGraphOperation -Times 0 -Scope It -ParameterFilter { $Patch }
+    }
+
+    It "returns the app after an explicitly successful commit" {
+        $App = Update-IntuneWin32AppPackageFile -ID $script:AppId -FilePath $script:Package
+        $App.id | Should Be $script:AppId
+        Assert-MockCalled Invoke-MSGraphOperation -Times 1 -Scope It -ParameterFilter { $Post -and $Resource -match '/commit$' }
+        Assert-MockCalled Invoke-MSGraphOperation -Times 1 -Scope It -ParameterFilter { $Patch }
+    }
+
+    It "returns the app after AzCopy and commit succeed" {
+        $Parameters = @{ FilePath = $script:Package; DisplayName = 'app'; Description = 'app'; Publisher = 'app'; InstallCommandLine = 'install'; UninstallCommandLine = 'uninstall'; InstallExperience = 'system'; RestartBehavior = 'suppress'; DetectionRule = @([ordered]@{ test = 'value' }); UseAzCopy = $true }
+        $App = Add-IntuneWin32App @Parameters
+        $App.id | Should Be $script:AppId
+        Assert-MockCalled Invoke-AzureCopyUtility -Times 1 -Scope It
+        Assert-MockCalled Invoke-MSGraphOperation -Times 1 -Scope It -ParameterFilter { $Post -and $Resource -match '/commit$' }
+        Assert-MockCalled Invoke-MSGraphOperation -Times 1 -Scope It -ParameterFilter { $Patch }
+    }
+}
+
+Describe "Native process exit handling" {
+    It "captures a short-lived process exit code in Windows PowerShell" {
+        $OldTemp = $env:TEMP
+        $env:TEMP = $TestDrive
+        try {
+            $Directory = Join-Path $TestDrive "AzCopy\azcopy_windows_amd64_real"
+            New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+            Add-Type -TypeDefinition 'public class Program { public static int Main(string[] args) { return 7; } }' -OutputAssembly (Join-Path $Directory "AzCopy.exe") -OutputType ConsoleApplication
+            $Message = try { Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
+            $Message | Should Match "exitCode=7; status=Failed"
+        }
+        finally { $env:TEMP = $OldTemp }
+    }
+}
+
+Describe "Native blob upload failures" {
+    BeforeEach {
+        $script:OldAccessToken = $Global:AccessToken
+        $Global:AccessToken = @{ ExpiresOn = [DateTimeOffset]::UtcNow.AddHours(1) }
+        $script:NativeFile = Join-Path $TestDrive "content.bin"
+        Set-Content -Path $script:NativeFile -Value "content"
+        Mock Start-Sleep {}
+        Mock Invoke-AzureStorageBlobUploadChunk { throw "sig=secret" }
+        Mock Invoke-AzureStorageBlobUploadFinalize {}
+    }
+    AfterEach { $Global:AccessToken = $script:OldAccessToken }
+
+    It "throws after exhausted retries and does not finalize or expose the error" {
+        $Messages = @(try { Invoke-AzureStorageBlobUpload -StorageUri "uri" -FilePath $script:NativeFile -Resource "resource" 3>&1 } catch { $_.Exception.Message })
+        ($Messages | Out-String) | Should Match "Failed to upload chunk after"
+        ($Messages | Out-String) | Should Not Match "secret"
+        Assert-MockCalled Invoke-AzureStorageBlobUploadFinalize -Times 0 -Scope It
+        $Stream = [IO.File]::Open($script:NativeFile, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $Stream.Dispose()
+    }
+
+    It "throws if block list finalization exhausts its retries" {
+        Mock Invoke-AzureStorageBlobUploadChunk {}
+        Mock Invoke-AzureStorageBlobUploadFinalize { throw 'sig=secret' }
+        $Messages = @(try { Invoke-AzureStorageBlobUpload -StorageUri "uri" -FilePath $script:NativeFile -Resource "resource" 3>&1 } catch { $_.Exception.Message })
+        ($Messages | Out-String) | Should Match "Failed to finalize upload after"
+        ($Messages | Out-String) | Should Not Match "secret"
+        Assert-MockCalled Invoke-AzureStorageBlobUploadFinalize -Times 8 -Exactly -Scope It
+    }
+}

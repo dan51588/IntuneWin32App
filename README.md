@@ -51,6 +51,11 @@ Install-Module -Name "IntuneWin32App" -AcceptLicense
 ## Module dependencies
 As of version 1.5.0, the IntuneWin32App module has **no external dependencies**. The module now uses native OAuth 2.0 implementation for all authentication flows, eliminating the need for MSAL.PS or any other third-party modules.
 
+## Upload failures and diagnostics
+`Add-IntuneWin32App -UseAzCopy` uses AzCopy for content of at least 100 MB. AzCopy must report a successful exit and a complete, successful transfer summary; a failed or unverifiable transfer terminates without falling back or committing the file. Smaller content uses the native uploader. `Update-IntuneWin32AppPackageFile` uses the native uploader. Native upload and Intune content processing failures also terminate before committing or updating the content version.
+
+With `-Verbose`, AzCopy emits an `AzCopyDiagnostics;` record with a safe exit code, status, available transfer counts, and category. The record is included in transfer errors as well. Content errors include validated app, content version, and file IDs when available, plus an allowlisted upload state and reason. Raw AzCopy output, SAS URIs, and encryption data are not included. AzCopy output is captured rather than displayed in either window mode. A returned app object reflects the Graph response after content commit; it does not guarantee that Intune publishing has completed.
+
 ## Authentication
 The IntuneWin32App module uses the `Connect-MSIntuneGraph` function to authenticate with Microsoft Graph API. As of version 1.5.0, the module implements native OAuth 2.0 flows without external dependencies.
 

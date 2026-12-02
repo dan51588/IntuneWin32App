@@ -48,7 +48,6 @@ function Invoke-AzureStorageBlobUploadFinalize {
         $WebResponse = Invoke-RestMethod -Uri $Uri -Method "Put" -Body $XML -Headers $Headers -ErrorAction Stop
         return $WebResponse
     } catch {
-        Write-Warning -Message "Failed to finalize Azure Storage blob upload. Error message: $($_.Exception.Message)"
-        throw $_
+        throw "Failed to finalize Azure Storage blob upload."
     }
 }

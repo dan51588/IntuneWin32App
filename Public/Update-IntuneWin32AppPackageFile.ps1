@@ -91,70 +91,87 @@ function Update-IntuneWin32AppPackageFile {
                     $SubFolderName = "Expand_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 12)
                     $IntuneWinFilePath = Expand-IntuneWin32AppCompressedFile -FilePath $FilePath -FileName $IntuneWinXMLMetaData.ApplicationInfo.FileName -FolderName $SubFolderName
                     if ($null -ne $IntuneWinFilePath) {
-                        # Create a new file entry in Intune for the upload of the .intunewin file
-                        Write-Verbose -Message "Constructing Win32 app content file body for uploading of .intunewin file"
-                        $Win32AppFileBody = [ordered]@{
-                            "@odata.type" = "#microsoft.graph.mobileAppContentFile"
-                            "name" = $IntuneWinXMLMetaData.ApplicationInfo.FileName
-                            "size" = [int64]$IntuneWinXMLMetaData.ApplicationInfo.UnencryptedContentSize
-                            "sizeEncrypted" = (Get-Item -Path $IntuneWinFilePath).Length
-                            "manifest" = $null
-                            "isDependency" = $false
-                        }
+                        try {
+                            # Create a new file entry in Intune for the upload of the .intunewin file
+                            Write-Verbose -Message "Constructing Win32 app content file body for uploading of .intunewin file"
+                            $Win32AppFileBody = [ordered]@{
+                                "@odata.type" = "#microsoft.graph.mobileAppContentFile"
+                                "name" = $IntuneWinXMLMetaData.ApplicationInfo.FileName
+                                "size" = [int64]$IntuneWinXMLMetaData.ApplicationInfo.UnencryptedContentSize
+                                "sizeEncrypted" = (Get-Item -Path $IntuneWinFilePath).Length
+                                "manifest" = $null
+                                "isDependency" = $false
+                            }
 
-                        # Create the contentVersions files resource
-                        $Win32AppFileContentRequest = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32App.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32AppContentVersionRequest.id)/files" -Body ($Win32AppFileBody | ConvertTo-Json)
-                        if ([string]::IsNullOrEmpty($Win32AppFileContentRequest.id)) {
-                            Write-Warning -Message "Failed to create Azure Storage blob for contentVersions/files resource for Win32 app"
-                        }
-                        else {
-                            # Wait for the Win32 app file content URI to be created
-                            Write-Verbose -Message "Waiting for Intune service to process contentVersions/files request"
-                            $FilesUri = "deviceAppManagement/mobileApps/$($Win32App.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32AppContentVersionRequest.id)/files/$($Win32AppFileContentRequest.id)"
-                            $ContentVersionsFiles = Wait-IntuneWin32AppFileProcessing -Stage "AzureStorageUriRequest" -Resource $FilesUri
+                            # Create the contentVersions files resource
+                            $Win32AppFileContentRequest = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32App.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32AppContentVersionRequest.id)/files" -Body ($Win32AppFileBody | ConvertTo-Json)
+                            if ([string]::IsNullOrEmpty($Win32AppFileContentRequest.id)) {
+                                Write-Warning -Message "Failed to create Azure Storage blob for contentVersions/files resource for Win32 app"
+                            }
+                            else {
+                                # Wait for the Win32 app file content URI to be created
+                                Write-Verbose -Message "Waiting for Intune service to process contentVersions/files request"
+                                $FilesUri = "deviceAppManagement/mobileApps/$($Win32App.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32AppContentVersionRequest.id)/files/$($Win32AppFileContentRequest.id)"
+                                $ContentVersionsFiles = Wait-IntuneWin32AppFileProcessing -Stage "AzureStorageUriRequest" -Resource $FilesUri
                             
-                            # Upload .intunewin file to Azure Storage blob
-                            Invoke-AzureStorageBlobUpload -StorageUri $ContentVersionsFiles.azureStorageUri -FilePath $IntuneWinFilePath -Resource $FilesUri
+                                # Upload .intunewin file to Azure Storage blob
+                                try {
+                                    Invoke-AzureStorageBlobUpload -StorageUri $ContentVersionsFiles.azureStorageUri -FilePath $IntuneWinFilePath -Resource $FilesUri -ErrorAction Stop
+                                }
+                                catch {
+                                    throw (Get-IntuneWin32AppContentFailure -Resource $FilesUri -Reason "TransferFailed")
+                                }
 
-                            # Retrieve encryption meta data from .intunewin file
-                            $IntuneWinEncryptionInfo = [ordered]@{
-                                "encryptionKey" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.EncryptionKey
-                                "macKey" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.macKey
-                                "initializationVector" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.initializationVector
-                                "mac" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.mac
-                                "profileIdentifier" = "ProfileVersion1"
-                                "fileDigest" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.fileDigest
-                                "fileDigestAlgorithm" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.fileDigestAlgorithm
-                            }
-                            $IntuneWinFileEncryptionInfo = @{
-                                "fileEncryptionInfo" = $IntuneWinEncryptionInfo
-                            }
+                                # Retrieve encryption meta data from .intunewin file
+                                $IntuneWinEncryptionInfo = [ordered]@{
+                                    "encryptionKey" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.EncryptionKey
+                                    "macKey" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.macKey
+                                    "initializationVector" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.initializationVector
+                                    "mac" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.mac
+                                    "profileIdentifier" = "ProfileVersion1"
+                                    "fileDigest" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.fileDigest
+                                    "fileDigestAlgorithm" = $IntuneWinXMLMetaData.ApplicationInfo.EncryptionInfo.fileDigestAlgorithm
+                                }
+                                $IntuneWinFileEncryptionInfo = @{
+                                    "fileEncryptionInfo" = $IntuneWinEncryptionInfo
+                                }
 
-                            # Create file commit request
-                            $CommitResource = "deviceAppManagement/mobileApps/$($Win32App.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32AppContentVersionRequest.id)/files/$($Win32AppFileContentRequest.id)/commit"
-                            $Win32AppFileCommitRequest = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource $CommitResource -Body ($IntuneWinFileEncryptionInfo | ConvertTo-Json)
+                                # Create file commit request
+                                $CommitResource = "deviceAppManagement/mobileApps/$($Win32App.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32AppContentVersionRequest.id)/files/$($Win32AppFileContentRequest.id)/commit"
+                                try {
+                                    $Win32AppFileCommitRequest = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource $CommitResource -Body ($IntuneWinFileEncryptionInfo | ConvertTo-Json) -WarningAction SilentlyContinue -ErrorAction Stop
+                                }
+                                catch {
+                                    throw (Get-IntuneWin32AppContentFailure -Resource $FilesUri -Reason "CommitRequestFailed")
+                                }
 
-                            # Wait for Intune service to process the commit file request
-                            Write-Verbose -Message "Waiting for Intune service to process the commit file request"
-                            $CommitFileRequest = Wait-IntuneWin32AppFileProcessing -Stage "CommitFile" -Resource $FilesUri
+                                # Wait for Intune service to process the commit file request
+                                Write-Verbose -Message "Waiting for Intune service to process the commit file request"
+                                $CommitFileRequest = Wait-IntuneWin32AppFileProcessing -Stage "CommitFile" -Resource $FilesUri
+                                if ($CommitFileRequest.uploadState -ne "commitFileSuccess") {
+                                    throw (Get-IntuneWin32AppContentFailure -Resource $FilesUri -Reason "UnexpectedState")
+                                }
                             
-                            # Update committedContentVersion property for Win32 app
-                            Write-Verbose -Message "Updating committedContentVersion property with ID '$($Win32AppContentVersionRequest.id)' for Win32 app with ID: $($Win32App.id)"
-                            $Win32AppFileCommitBody = [ordered]@{
-                                "@odata.type" = "#microsoft.graph.win32LobApp"
-                                "committedContentVersion" = $Win32AppContentVersionRequest.id
-                                "largeIcon" = $Win32App.largeIcon
+                                # Update committedContentVersion property for Win32 app
+                                Write-Verbose -Message "Updating committedContentVersion property with ID '$($Win32AppContentVersionRequest.id)' for Win32 app with ID: $($Win32App.id)"
+                                $Win32AppFileCommitBody = [ordered]@{
+                                    "@odata.type" = "#microsoft.graph.win32LobApp"
+                                    "committedContentVersion" = $Win32AppContentVersionRequest.id
+                                    "largeIcon" = $Win32App.largeIcon
+                                }
+                                $Win32AppFileCommitBodyRequest = Invoke-MSGraphOperation -Patch -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32App.id)" -Body ($Win32AppFileCommitBody | ConvertTo-Json)
+
+                                # Handle return output
+                                Write-Verbose -Message "Successfully updated Win32 app and committed file content to Azure Storage blob"
+                                $Win32AppRequest = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32App.id)"
+                                Write-Output -InputObject $Win32AppRequest
                             }
-                            $Win32AppFileCommitBodyRequest = Invoke-MSGraphOperation -Patch -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32App.id)" -Body ($Win32AppFileCommitBody | ConvertTo-Json)
 
-                            # Handle return output
-                            Write-Verbose -Message "Successfully updated Win32 app and committed file content to Azure Storage blob"
-                            $Win32AppRequest = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/mobileApps/$($Win32App.id)"
-                            Write-Output -InputObject $Win32AppRequest
                         }
-
-                        # Cleanup extracted .intunewin file in Extract folder
-                        Remove-Item -Path (Split-Path -Path $IntuneWinFilePath -Parent) -Recurse -Force -Confirm:$false | Out-Null
+                        finally {
+                            # Cleanup extracted .intunewin file in Extract folder
+                            Remove-Item -Path (Split-Path -Path $IntuneWinFilePath -Parent) -Recurse -Force -Confirm:$false | Out-Null
+                        }
                     }
                 }
             }
