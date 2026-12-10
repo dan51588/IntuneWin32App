@@ -587,7 +587,7 @@ function Add-IntuneWin32App {
                                     }
                                     catch {
                                         $Failure = Get-IntuneWin32AppContentFailure -Resource $FilesUri -Reason "TransferFailed"
-                                        if ($_.Exception.Message -match '^AzCopyDiagnostics; (?:exitCode=-?\d+; )?status=(?:Success|Failed|Unknown);(?: (?:total|completed|failed|skipped)=\d+;)* category=(?:None|ExitCode|Incomplete|StartFailed|ProcessError|Timeout|RenewalFailed)$') {
+                                        if (Test-AzCopyDiagnosticRecord -Message $_.Exception.Message) {
                                             $Failure += "; " + $_.Exception.Message
                                         }
                                         throw $Failure

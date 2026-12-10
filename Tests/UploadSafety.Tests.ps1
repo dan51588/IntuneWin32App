@@ -18,14 +18,21 @@ $Root = Split-Path $PSScriptRoot -Parent
 Describe "AzCopy transfer verification" {
     BeforeEach {
         $script:OldTemp = $env:TEMP
+        $script:OldAzCopyEnvironment = @{}
+        foreach ($Name in @("AZCOPY_AUTO_LOGIN_TYPE", "AZCOPY_JOB_PLAN_LOCATION", "AZCOPY_LOG_LOCATION")) {
+            $script:OldAzCopyEnvironment[$Name] = [System.Environment]::GetEnvironmentVariable($Name, "Process")
+        }
         $env:TEMP = $TestDrive
-        New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive "AzCopy\azcopy_windows_amd64_test") | Out-Null
+        $script:CachedAzCopyDirectory = Join-Path $TestDrive "AzCopy\azcopy_windows_amd64_test"
+        New-Item -ItemType Directory -Force -Path $script:CachedAzCopyDirectory | Out-Null
+        Set-Content -Path (Join-Path $script:CachedAzCopyDirectory "AzCopy.exe") -Value "mock"
         $script:ExitCode = 0
+        $script:ErrorOutput = "https://example.invalid/?sig=secret"
         $script:Summary = '{"JobStatus":"Completed","TotalTransfers":"1","TransfersCompleted":"1","TransfersFailed":"0","TransfersSkipped":"0"}'
         Mock Start-Process {
             $Record = @{ MessageType = "EndOfJob"; MessageContent = $script:Summary } | ConvertTo-Json -Compress
             [System.IO.File]::WriteAllText($RedirectStandardOutput, $Record)
-            [System.IO.File]::WriteAllText($RedirectStandardError, "https://example.invalid/?sig=secret")
+            [System.IO.File]::WriteAllText($RedirectStandardError, $script:ErrorOutput)
             $Result = [pscustomobject]@{ HasExited = $true; ExitCode = $script:ExitCode }
             $Result | Add-Member ScriptMethod WaitForExit { param($Timeout) return $true }
             $Result | Add-Member ScriptMethod Dispose {}
@@ -33,12 +40,17 @@ Describe "AzCopy transfer verification" {
         }
 
     }
-    AfterEach { $env:TEMP = $script:OldTemp }
+    AfterEach {
+        $env:TEMP = $script:OldTemp
+        foreach ($Name in $script:OldAzCopyEnvironment.Keys) {
+            [System.Environment]::SetEnvironmentVariable($Name, $script:OldAzCopyEnvironment[$Name], "Process")
+        }
+    }
 
     It "accepts a complete successful transfer and emits only safe diagnostics" {
         $Output = @(Invoke-AzureCopyUtility -StorageUri "https://example.invalid/?sig=secret" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden -Verbose 4>&1)
         $Output.Count | Should Be 1
-        $Output[0].Message | Should Be "AzCopyDiagnostics; exitCode=0; status=Success; total=1; completed=1; failed=0; skipped=0; category=None"
+        $Output[0].Message | Should Match "^AzCopyDiagnostics; exitCode=0; status=Success; total=1; completed=1; failed=0; skipped=0; category=None; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=none; planFiles=\d+; logFiles=\d+; detail="
         ($Output | Out-String) | Should Not Match "secret"
     }
 
@@ -46,8 +58,52 @@ Describe "AzCopy transfer verification" {
         $script:ExitCode = 7
         $script:Summary = '{"JobStatus":"Failed","TotalTransfers":1,"TransfersCompleted":0,"TransfersFailed":1,"TransfersSkipped":0,"details":"sig=secret"}'
         $Message = try { Invoke-AzureCopyUtility -StorageUri "https://example.invalid/?sig=secret" -FilePath "test.bin" -Resource "resource" -WindowStyle NoNewWindow } catch { $_.Exception.Message }
-        $Message | Should Be "AzCopyDiagnostics; exitCode=7; status=Failed; total=1; completed=0; failed=1; skipped=0; category=ExitCode"
+        $Message | Should Match "^AzCopyDiagnostics; exitCode=7; status=Failed; total=1; completed=0; failed=1; skipped=0; category=ExitCode; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+; detail="
         $Message | Should Not Match "secret"
+    }
+
+    It "adds bounded redacted error context and safe runtime metadata" {
+        $script:ExitCode = 1
+        $script:Summary = '{"JobID":"33333333-3333-3333-3333-333333333333","JobStatus":"Failed","TotalTransfers":"1","TransfersCompleted":"0","TransfersFailed":"0","TransfersSkipped":"0","FailedTransfers":[{"ErrorCode":"403"}]}'
+        $script:ErrorOutput = "ERROR request failed https://storage.example/container/blob?sv=secret&sig=secret C:\Users\alice\content.bin ?opaque=opaque-secret token=abc123 SharedKey=shared-secret" + [char]0 + ("x" * 1000)
+        $env:AZCOPY_AUTO_LOGIN_TYPE = "MSI"
+        $env:AZCOPY_JOB_PLAN_LOCATION = Join-Path $TestDrive "plans"
+        $env:AZCOPY_LOG_LOCATION = Join-Path $TestDrive "logs"
+        New-Item -ItemType Directory -Force -Path $env:AZCOPY_JOB_PLAN_LOCATION, $env:AZCOPY_LOG_LOCATION | Out-Null
+        Set-Content -Path (Join-Path $env:AZCOPY_JOB_PLAN_LOCATION "old.plan") -Value "stale"
+        Set-Content -Path (Join-Path $env:AZCOPY_LOG_LOCATION "33333333-3333-3333-3333-333333333333.log") -Value "INFO: started`nERR: server rejected https://storage.example/container/blob?sig=secret"
+        $Message = try { Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
+        $Message | Should Match "AzCopyDiagnostics; exitCode=1; status=Failed; total=1; completed=0; failed=0; skipped=0; category=ExitCode; version=Unknown; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=.*AZCOPY_AUTO_LOGIN_TYPE.*; planFiles=1; logFiles=1; detail="
+        $Message | Should Not Match "secret|abc123|C:\\Users|storage.example|opaque|shared-secret"
+        $Message | Should Match "server rejected"
+        ([regex]::Match($Message, 'detail=(.*)$').Groups[1].Value.Length) | Should BeLessThan 601
+        (Test-AzCopyDiagnosticRecord -Message $Message) | Should Be $true
+        $Message | Should Not Match "MSI"
+    }
+
+    It "reuses a valid cached executable on repeat calls in one PowerShell process" {
+        Mock Invoke-WebRequest { throw "Unexpected AzCopy download" }
+        $First = Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden -Verbose 4>&1
+        $Second = Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden -Verbose 4>&1
+        $First[-1].Message | Should Match "status=Success"
+        $Second[-1].Message | Should Match "status=Success"
+        Assert-MockCalled Start-Process -Times 2 -Scope It
+        Assert-MockCalled Invoke-WebRequest -Times 0 -Scope It
+    }
+
+    It "recovers from an incomplete cached AzCopy directory using isolated staging" {
+        Remove-Item -LiteralPath (Join-Path $script:CachedAzCopyDirectory "AzCopy.exe") -Force
+        Mock Invoke-WebRequest { Set-Content -Path $OutFile -Value "mock archive" }
+        Mock Expand-Archive {
+            $Extracted = Join-Path $DestinationPath "azcopy_windows_amd64_mock"
+            New-Item -ItemType Directory -Force -Path $Extracted | Out-Null
+            Set-Content -Path (Join-Path $Extracted "AzCopy.exe") -Value "mock"
+        }
+        $Output = Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden -Verbose 4>&1
+        $Output[-1].Message | Should Match "status=Success"
+        Assert-MockCalled Invoke-WebRequest -Times 1 -Scope It
+        Assert-MockCalled Expand-Archive -Times 1 -Scope It
+        @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter "AzCopyDownload_*").Count | Should Be 0
     }
 
     It "rejects zero exit with skipped transfers" {
@@ -59,14 +115,20 @@ Describe "AzCopy transfer verification" {
     It "rejects missing or malformed summaries" {
         $script:Summary = "sig=secret"
         $Message = try { Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
-        $Message | Should Be "AzCopyDiagnostics; exitCode=0; status=Failed; category=Incomplete"
+        $Message | Should Match "^AzCopyDiagnostics; exitCode=0; status=Failed; category=Incomplete; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+; detail="
         $Message | Should Not Match "secret"
     }
 
     It "sanitizes process start errors" {
         Mock Start-Process { throw "sig=secret" }
         $Message = try { Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
-        $Message | Should Be "AzCopyDiagnostics; status=Unknown; category=StartFailed"
+        $Message | Should Match "^AzCopyDiagnostics; status=Unknown; category=StartFailed; detail=sig=\[redacted\]; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+$"
+    }
+
+    It "redacts quoted paths with spaces, credentials and control characters" {
+        $Safe = ConvertTo-AzCopySafeDetail -Lines @('ERROR open "C:\Users\Alice Smith\package file.intunewin" and C:\Users\Alice Smith\other file.bin sig=secret Bearer abc123' + [char]0 + " failed")
+        $Safe | Should Match "ERROR open \[path\] and \[path\] sig=\[redacted\] Bearer \[redacted\] failed"
+        $Safe | Should Not Match "Alice|package file|other file|secret|abc123|[\x00-\x1F]"
     }
 
 }
@@ -136,7 +198,7 @@ Describe "Public content commit gates" {
         Mock Invoke-AzureCopyUtility { throw 'AzCopyDiagnostics; exitCode=7; status=Failed; category=ExitCode' }
         $args = @{ FilePath = $script:Package; DisplayName = 'app'; Description = 'app'; Publisher = 'app'; InstallCommandLine = 'install'; UninstallCommandLine = 'uninstall'; InstallExperience = 'system'; RestartBehavior = 'suppress'; DetectionRule = @([ordered]@{ test = 'value' }); UseAzCopy = $true }
         $Message = try { Add-IntuneWin32App @args } catch { $_.Exception.Message }
-        $Message | Should Match 'reason=TransferFailed; AzCopyDiagnostics; exitCode=7'
+        $Message | Should Match 'reason=TransferFailed; AzCopyDiagnostics; exitCode=7; status=Failed'
         Assert-MockCalled Invoke-AzureStorageBlobUpload -Times 0 -Scope It
         Assert-MockCalled Invoke-MSGraphOperation -Times 0 -Scope It -ParameterFilter { $Post -and $Resource -match '/commit$' }
         Test-Path $script:Expanded | Should Be $false
