@@ -26,7 +26,13 @@ function Invoke-AzureStorageBlobUploadRenew {
         [string]$Resource
     )
     $Resource = $Resource -replace '^deviceAppManagement/', ''
-    $RenewSASURIRequest = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/$($Resource)/renewUpload" -Body "{}" -WarningAction SilentlyContinue -ErrorAction Stop
+    # Prevent an authentication-related break in the Graph helper from escaping the upload.
+    $RequestReturned = $false
+    do {
+        $RenewSASURIRequest = Invoke-MSGraphOperation -Post -APIVersion "Beta" -Resource "deviceAppManagement/$($Resource)/renewUpload" -Body "{}" -WarningAction SilentlyContinue -ErrorAction Stop
+        $RequestReturned = $true
+    } while ($false)
+    if (-not $RequestReturned) { throw "SAS URI renewal request did not complete" }
 
     # Loop to wait for the renewal process to complete and check the status
     $attempts = 0
@@ -34,7 +40,12 @@ function Invoke-AzureStorageBlobUploadRenew {
     $waitTime = 5 # seconds
 
     while ($attempts -lt $maxAttempts) {
-        $FilesProcessingRequest = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/$($Resource)" -WarningAction SilentlyContinue -ErrorAction Stop
+        $RequestReturned = $false
+        do {
+            $FilesProcessingRequest = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource "deviceAppManagement/$($Resource)" -WarningAction SilentlyContinue -ErrorAction Stop
+            $RequestReturned = $true
+        } while ($false)
+        if (-not $RequestReturned) { throw "SAS URI renewal status request did not complete" }
         if ($FilesProcessingRequest.uploadState -eq "azureStorageUriRenewalSuccess") {
             return $FilesProcessingRequest.azureStorageUri
         } elseif ($FilesProcessingRequest.uploadState -eq "azureStorageUriRenewalFailed") {

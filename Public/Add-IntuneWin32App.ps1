@@ -559,6 +559,7 @@ function Add-IntuneWin32App {
                                     Write-Verbose -Message "Waiting for Intune service to process contentVersions/files request"
                                     $FilesUri = "deviceAppManagement/mobileApps/$($Win32MobileAppRequest.id)/microsoft.graph.win32LobApp/contentVersions/$($Win32MobileAppContentVersionRequest.id)/files/$($Win32MobileAppFileContentRequest.id)"
                                     $ContentVersionsFiles = Wait-IntuneWin32AppFileProcessing -Stage "AzureStorageUriRequest" -Resource $FilesUri
+                                    $SasReceivedAt = [DateTimeOffset]::UtcNow
 
                                     # Upload .intunewin file to Azure Storage blob
                                     try {
@@ -575,6 +576,7 @@ function Add-IntuneWin32App {
                                                     FilePath = $IntuneWinFilePath
                                                     Resource = $FilesUri
                                                     WindowStyle = $AzCopyWindowStyle
+                                                    SasReceivedAt = $SasReceivedAt
                                                     ErrorAction = "Stop"
                                                 }
                                                 Invoke-AzureCopyUtility @SplatArgs

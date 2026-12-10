@@ -152,6 +152,147 @@ function Get-AzCopyFailureSignals {
     return $Signals
 }
 
+function Get-AzCopySasShape {
+    param([string]$StorageUri, [string]$AgeSeconds, [string]$SameAsPrevious)
+
+    $Uri = $null
+    if (-not [uri]::TryCreate($StorageUri, [UriKind]::Absolute, [ref]$Uri)) { return [ordered]@{} }
+    $Allowed = @("sv", "ss", "srt", "sr", "sp", "st", "se", "sip", "spr", "sig", "skoid", "sktid", "skt", "ske", "sks", "skv", "rscc", "rscd", "rsce", "rscl", "rsct", "si", "sdd", "saoid", "suoid", "scid", "ses")
+    $Names = @{}
+    $Other = 0
+    $Signatures = @()
+    $HasQuery = -not [string]::IsNullOrEmpty($Uri.Query)
+    if ($HasQuery) {
+        foreach ($Part in $Uri.Query.TrimStart('?').Split('&')) {
+            if ($Part -eq "") { continue }
+            $Separator = $Part.IndexOf('=')
+            $NameText = if ($Separator -ge 0) { $Part.Substring(0, $Separator) } else { $Part }
+            $Name = [uri]::UnescapeDataString($NameText).ToLowerInvariant()
+            if ($Name -in $Allowed) {
+                $Names[$Name] = $true
+                if ($Name -eq "sig") {
+                    $Signatures += if ($Separator -ge 0) { [uri]::UnescapeDataString($Part.Substring($Separator + 1)) } else { "" }
+                }
+            }
+            else { $Other++ }
+        }
+    }
+    $Segments = @($Uri.AbsolutePath.Split('/') | Where-Object { $_ -ne "" })
+    $FileNameKind = "Unknown"
+    if ($Segments.Count -gt 0 -and -not $Uri.AbsolutePath.EndsWith('/')) {
+        $FileName = [uri]::UnescapeDataString($Segments[-1])
+        if ($FileName -match '[^\x00-\x7F]') { $FileNameKind = "NonAscii" }
+        elseif ($FileName -match '[^A-Za-z0-9._~-]') { $FileNameKind = "HasSpaceOrReserved" }
+        else { $FileNameKind = "ASCII" }
+    }
+    $ParameterNames = @($Names.Keys | Sort-Object)
+    return [ordered]@{
+        sasParams = if ($ParameterNames.Count) { $ParameterNames -join ',' } else { "none" }
+        otherParams = [string]$Other
+        sigPresent = [string]($Signatures.Count -gt 0)
+        sigLength = if ($Signatures.Count -eq 1) { [string]$Signatures[0].Length } else { "Unknown" }
+        uriHasQuery = [string]$HasQuery
+        uriPathSegments = [string]$Segments.Count
+        uriFileNameKind = $FileNameKind
+        sasUriAgeSeconds = $AgeSeconds
+        sasIsSameAsPreviousFileUri = $SameAsPrevious
+    }
+}
+
+function Get-AzCopyIntuneFileState {
+    param([string]$Resource, [string]$Phase, [int]$Attempt)
+
+    $State = "Unknown"
+    $Expiry = "Unknown"
+    $QueryStatus = "Failed"
+    try {
+        $VerbosePreference = "SilentlyContinue"
+        $WarningPreference = "SilentlyContinue"
+        $File = $null
+        # Graph helpers can use an unlabelled break when authentication is unavailable.
+        do {
+            $File = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource $Resource -ErrorAction Stop
+        } while ($false)
+        if ($null -ne $File) {
+            $QueryStatus = "Success"
+            $AllowedStates = @("azureStorageUriRequestPending", "azureStorageUriRequestSuccess", "azureStorageUriRequestFailed", "azureStorageUriRequestTimedOut", "azureStorageUriRenewalPending", "azureStorageUriRenewalSuccess", "azureStorageUriRenewalFailed", "azureStorageUriRenewalTimedOut", "commitFilePending", "commitFileSuccess", "commitFileFailed", "commitFileTimedOut")
+            if ($File.uploadState -cin $AllowedStates) { $State = $File.uploadState }
+            $Date = [DateTimeOffset]::MinValue
+            if ([DateTimeOffset]::TryParse([string]$File.azureStorageUriExpirationDateTime, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$Date)) {
+                $Expiry = [string][long][Math]::Floor(($Date.ToUniversalTime() - [DateTimeOffset]::UtcNow).TotalMinutes)
+            }
+        }
+    }
+    catch { }
+    return "IntuneFileState; phase=$Phase; attempt=$Attempt; queryStatus=$QueryStatus; uploadState=$State; expiryMinutesRemaining=$Expiry"
+}
+
+function Get-AzCopyRenewedUri {
+    param([string]$Resource, [string]$StorageUri)
+
+    try {
+        $FreshUri = $null
+        # Contain unlabelled breaks from the Graph helpers used by renewal.
+        do {
+            $FreshUri = Invoke-AzureStorageBlobUploadRenew -Resource $Resource -WarningAction SilentlyContinue -ErrorAction Stop
+        } while ($false)
+    }
+    catch { throw "AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=RequestFailed" }
+    if ([string]::IsNullOrWhiteSpace($FreshUri)) { throw "AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Missing" }
+    if ($FreshUri -ceq $StorageUri) { throw "AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Unchanged" }
+    try {
+        $Previous = [uri]$StorageUri
+        $Fresh = [uri]$FreshUri
+        if (-not $Previous.IsAbsoluteUri -or -not $Fresh.IsAbsoluteUri) { throw "Invalid URI" }
+        if ($Fresh.Scheme -ne "https" -or $Fresh.Host -ine $Previous.Host -or $Fresh.Port -ne $Previous.Port -or $Fresh.AbsolutePath -cne $Previous.AbsolutePath) {
+            throw "AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=DifferentBlob"
+        }
+        $Signatures = @()
+        foreach ($Uri in @($Previous, $Fresh)) {
+            $Values = @()
+            foreach ($Part in $Uri.Query.TrimStart('?').Split('&')) {
+                $Separator = $Part.IndexOf('=')
+                if ($Separator -ge 0 -and [uri]::UnescapeDataString($Part.Substring(0, $Separator)) -ieq "sig") {
+                    $Values += [uri]::UnescapeDataString($Part.Substring($Separator + 1))
+                }
+            }
+            $Signatures += ,$Values
+        }
+        if ($Signatures[1].Count -ne 1 -or [string]::IsNullOrWhiteSpace($Signatures[1][0])) {
+            throw "AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Missing"
+        }
+        if ($Signatures[0].Count -eq 1 -and $Signatures[0][0] -ceq $Signatures[1][0]) {
+            throw "AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Unchanged"
+        }
+    }
+    catch {
+        if ($_.Exception.Message -in @("AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=DifferentBlob", "AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Missing", "AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Unchanged")) { throw $_.Exception.Message }
+        throw "AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Unknown"
+    }
+    return $FreshUri
+}
+
+function Invoke-AzCopyNativeFallback {
+    param([string]$Resource, [string]$StorageUri, [string]$FilePath)
+
+    try {
+        $FreshUri = Get-AzCopyRenewedUri -Resource $Resource -StorageUri $StorageUri -ErrorAction Stop
+        $Completed = $false
+        do {
+            $null = Invoke-AzureStorageBlobUpload -StorageUri $FreshUri -FilePath $FilePath -Resource $Resource -WarningAction SilentlyContinue -ErrorAction Stop
+            $Completed = $true
+        } while ($false)
+        if (-not $Completed) { throw "Native upload did not complete" }
+        Write-Verbose -Message "AzCopyFallback; attempted=True; outcome=Success"
+    }
+    catch {
+        Write-Verbose -Message "AzCopyFallback; attempted=True; outcome=Failed"
+        $Message = $_.Exception.Message
+        if (Test-AzCopyDiagnosticRecord -Message $Message) { throw $Message }
+        throw "AzCopyDiagnostics; status=Failed; category=NativeFallbackFailed"
+    }
+}
+
 function Test-AzCopyDiagnosticRecord {
     param([string]$Message)
 
@@ -166,10 +307,10 @@ function Test-AzCopyDiagnosticRecord {
         switch ($Name) {
             "exitCode" { if ($Value -notmatch '^-?\d+$') { return $false } }
             "status" { if ($Value -notin @("Success", "Failed", "Unknown")) { return $false } }
-            { $_ -in @("total", "completed", "failed", "skipped", "planFiles", "logFiles") } {
+            { $_ -in @("total", "completed", "failed", "skipped", "planFiles", "logFiles", "otherParams", "uriPathSegments") } {
                 if ($Value -notmatch '^(?:\d+|Unknown)$') { return $false }
             }
-            "category" { if ($Value -notin @("None", "ExitCode", "Incomplete", "StartFailed", "ProcessError", "Timeout", "RenewalFailed")) { return $false } }
+            "category" { if ($Value -notin @("None", "ExitCode", "Incomplete", "StartFailed", "ProcessError", "Timeout", "RenewalFailed", "NativeFallbackFailed")) { return $false } }
             "version" { if ($Value -notmatch '^(?:Unknown|[A-Za-z0-9._+-]{1,40})$') { return $false } }
             "exeExists" { if ($Value -notin @("True", "False")) { return $false } }
             "priorProcess" { if ($Value -notin @("True", "False", "Unknown")) { return $false } }
@@ -181,6 +322,17 @@ function Test-AzCopyDiagnosticRecord {
             "authDetail" { if ($Value -cnotin @("SignatureMismatch", "StartTimeInFuture", "Expired", "NoAuthenticationInformation", "Unknown")) { return $false } }
             "fileSizeBytes" { if ($Value -notmatch '^\d+$') { return $false } }
             "destHostKind" { if ($Value -cnotin @("blob.core.windows.net", "other", "Unknown")) { return $false } }
+            "sasParams" {
+                if ($Value -ne "none") {
+                    $Allowed = @("sv", "ss", "srt", "sr", "sp", "st", "se", "sip", "spr", "sig", "skoid", "sktid", "skt", "ske", "sks", "skv", "rscc", "rscd", "rsce", "rscl", "rsct", "si", "sdd", "saoid", "suoid", "scid", "ses")
+                    foreach ($Item in $Value.Split(',')) { if ($Item -cnotin $Allowed) { return $false } }
+                }
+            }
+            { $_ -in @("sigPresent", "uriHasQuery") } { if ($Value -cnotin @("True", "False")) { return $false } }
+            { $_ -in @("sigLength", "sasUriAgeSeconds") } { if ($Value -notmatch '^(?:\d+|Unknown)$') { return $false } }
+            "uriFileNameKind" { if ($Value -cnotin @("ASCII", "NonAscii", "HasSpaceOrReserved", "Unknown")) { return $false } }
+            "sasIsSameAsPreviousFileUri" { if ($Value -cnotin @("True", "False", "Unknown")) { return $false } }
+            "renewalReason" { if ($Value -cnotin @("Unchanged", "DifferentBlob", "RequestFailed", "Missing", "Unknown")) { return $false } }
             default { return $false }
         }
     }
@@ -204,13 +356,25 @@ function Invoke-AzureCopyUtility {
 
         [parameter(Mandatory = $true)]
         [ValidateSet("Hidden", "NoNewWindow")]
-        [string]$WindowStyle
+        [string]$WindowStyle,
+
+        [Nullable[DateTimeOffset]]$SasReceivedAt
     )
 
+    $SameAsPrevious = "Unknown"
+    $Hasher = [Security.Cryptography.SHA256]::Create()
+    try { $CurrentHash = [Convert]::ToBase64String($Hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($StorageUri))) }
+    finally { $Hasher.Dispose() }
+    if ($script:AzCopyPreviousFileUriHash -and $script:AzCopyPreviousFileResource -ne $Resource) {
+        $SameAsPrevious = [string]($CurrentHash -ceq $script:AzCopyPreviousFileUriHash)
+    }
+    $script:AzCopyPreviousFileUriHash = $CurrentHash
+    $script:AzCopyPreviousFileResource = $Resource
     $BackoffSeconds = @(5, 15, 30, 60)
     for ($Attempt = 1; $Attempt -le 5; $Attempt++) {
+        Write-Verbose -Message (Get-AzCopyIntuneFileState -Resource $Resource -Phase "Before" -Attempt $Attempt)
         try {
-            Invoke-AzureCopyUtilityAttempt -StorageUri $StorageUri -FilePath $FilePath -Resource $Resource -WindowStyle $WindowStyle -ErrorAction Stop
+            Invoke-AzureCopyUtilityAttempt -StorageUri $StorageUri -FilePath $FilePath -Resource $Resource -WindowStyle $WindowStyle -SasReceivedAt $SasReceivedAt -SameAsPrevious $SameAsPrevious -ErrorAction Stop
             $Signals = Get-AzCopyFailureSignals -Lines @() -StorageUri $StorageUri -FilePath $FilePath
             Write-Verbose -Message "AzCopyAttempt; attempt=$Attempt; httpStatus=None; errorCode=Unknown; authDetail=Unknown; sasStartOffsetSeconds=$($Signals.sasStartOffsetSeconds)"
             return
@@ -220,28 +384,30 @@ function Invoke-AzureCopyUtility {
             if (-not (Test-AzCopyDiagnosticRecord -Message $Message)) {
                 $Message = "AzCopyDiagnostics; status=Unknown; category=ProcessError"
             }
+            Write-Verbose -Message (Get-AzCopyIntuneFileState -Resource $Resource -Phase "AfterFailure" -Attempt $Attempt)
             $Values = @{ httpStatus = "None"; errorCode = "Unknown"; authDetail = "Unknown"; sasStartOffsetSeconds = "Unknown" }
             foreach ($Field in $Message.Substring("AzCopyDiagnostics; ".Length).Split(@("; "), [System.StringSplitOptions]::None)) {
                 if ($Field -match '^([a-zA-Z]+)=(.*)$' -and $Values.ContainsKey($Matches[1])) { $Values[$Matches[1]] = $Matches[2] }
             }
             Write-Verbose -Message "AzCopyAttempt; attempt=$Attempt; httpStatus=$($Values.httpStatus); errorCode=$($Values.errorCode); authDetail=$($Values.authDetail); sasStartOffsetSeconds=$($Values.sasStartOffsetSeconds)"
-            if ($Attempt -eq 5 -or $Values.httpStatus -ne "403" -or $Values.errorCode -cne "AuthenticationFailed") { throw $Message }
+            if ($Values.httpStatus -ne "403" -or $Values.errorCode -cne "AuthenticationFailed") { throw $Message }
+            if ($Attempt -eq 5) {
+                Invoke-AzCopyNativeFallback -Resource $Resource -StorageUri $StorageUri -FilePath $FilePath -ErrorAction Stop
+                return
+            }
             Start-Sleep -Seconds $BackoffSeconds[$Attempt - 1]
             try {
-                $FreshUri = Invoke-AzureStorageBlobUploadRenew -Resource $Resource -ErrorAction Stop
-                $Previous = [uri]$StorageUri
-                $Fresh = [uri]$FreshUri
-                if ([string]::IsNullOrWhiteSpace($FreshUri) -or -not $Previous.IsAbsoluteUri -or -not $Fresh.IsAbsoluteUri -or
-                    $FreshUri -ceq $StorageUri -or $Fresh.Scheme -ne "https" -or $Fresh.Host -ine $Previous.Host -or
-                    $Fresh.Port -ne $Previous.Port -or $Fresh.AbsolutePath -cne $Previous.AbsolutePath) {
-                    throw "Invalid renewed URI"
-                }
-                $StorageUri = $FreshUri
+                $StorageUri = Get-AzCopyRenewedUri -Resource $Resource -StorageUri $StorageUri -ErrorAction Stop
+                $SasReceivedAt = [DateTimeOffset]::UtcNow
             }
             catch {
-                $RenewalFailure = "AzCopyDiagnostics; status=Failed; category=RenewalFailed"
-                Write-Verbose -Message $RenewalFailure
-                throw $RenewalFailure
+                $RenewalMessage = $_.Exception.Message
+                if (-not (Test-AzCopyDiagnosticRecord -Message $RenewalMessage)) {
+                    $RenewalMessage = "AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Unknown"
+                }
+                Write-Verbose -Message $RenewalMessage
+                Invoke-AzCopyNativeFallback -Resource $Resource -StorageUri $StorageUri -FilePath $FilePath -ErrorAction Stop
+                return
             }
         }
     }
@@ -267,7 +433,11 @@ function Invoke-AzureCopyUtilityAttempt {
 
         [parameter(Mandatory = $true)]
         [ValidateSet("Hidden", "NoNewWindow")]
-        [string]$WindowStyle
+        [string]$WindowStyle,
+
+        [Nullable[DateTimeOffset]]$SasReceivedAt,
+
+        [string]$SameAsPrevious = "Unknown"
     )
 
     $Timer = [System.Diagnostics.Stopwatch]::StartNew()
@@ -280,6 +450,7 @@ function Invoke-AzureCopyUtilityAttempt {
     $AzCopyDirectory = $null
     $AzCopyPath = $null
     $Summary = $null
+    $SasAgeSeconds = "Unknown"
     $RuntimeDetails = Get-AzCopyRuntimeDiagnostics
     $Diagnostic = "AzCopyDiagnostics; status=Unknown; category=StartFailed"
     try {
@@ -318,6 +489,9 @@ function Invoke-AzureCopyUtilityAttempt {
         }
         if ($WindowStyle -eq "Hidden") { $StartArgs.WindowStyle = "Hidden" }
         else { $StartArgs.NoNewWindow = $true }
+        if ($null -ne $SasReceivedAt) {
+            $SasAgeSeconds = [string][long][Math]::Max(0, [Math]::Floor(([DateTimeOffset]::UtcNow - $SasReceivedAt).TotalSeconds))
+        }
         $Process = Start-Process @StartArgs
         $Diagnostic = "AzCopyDiagnostics; status=Unknown; category=ProcessError"
         $null = $Process.Handle
@@ -456,6 +630,8 @@ function Invoke-AzureCopyUtilityAttempt {
         }
         $Signals = Get-AzCopyFailureSignals -Lines @($SignalLines) -StorageUri $StorageUri -FilePath $FilePath
         foreach ($Name in $Signals.Keys) { $FailureFields += "$Name=$($Signals[$Name])" }
+        $Shape = Get-AzCopySasShape -StorageUri $StorageUri -AgeSeconds $SasAgeSeconds -SameAsPrevious $SameAsPrevious
+        foreach ($Name in $Shape.Keys) { $FailureFields += "$Name=$($Shape[$Name])" }
         $Diagnostic = "AzCopyDiagnostics; " + ($FailureFields -join "; ")
         Write-Verbose -Message $Diagnostic
         throw $Diagnostic

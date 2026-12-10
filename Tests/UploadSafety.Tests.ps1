@@ -49,17 +49,17 @@ Describe "AzCopy transfer verification" {
 
     It "accepts a complete successful transfer and emits only safe diagnostics" {
         $Output = @(Invoke-AzureCopyUtility -StorageUri "https://example.invalid/?sig=secret" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden -Verbose 4>&1)
-        $Output.Count | Should Be 2
-        $Output[0].Message | Should Match "^AzCopyDiagnostics; exitCode=0; status=Success; total=1; completed=1; failed=0; skipped=0; category=None; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=none; planFiles=\d+; logFiles=\d+$"
+        $Output.Count | Should Be 3
+        $Output[1].Message | Should Match "^AzCopyDiagnostics; exitCode=0; status=Success; total=1; completed=1; failed=0; skipped=0; category=None; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=none; planFiles=\d+; logFiles=\d+$"
         ($Output | Out-String) | Should Not Match "secret"
-        $Output[1].Message | Should Be "AzCopyAttempt; attempt=1; httpStatus=None; errorCode=Unknown; authDetail=Unknown; sasStartOffsetSeconds=Unknown"
+        $Output[2].Message | Should Be "AzCopyAttempt; attempt=1; httpStatus=None; errorCode=Unknown; authDetail=Unknown; sasStartOffsetSeconds=Unknown"
     }
 
     It "rejects a nonzero exit without exposing output" {
         $script:ExitCode = 7
         $script:Summary = '{"JobStatus":"Failed","TotalTransfers":1,"TransfersCompleted":0,"TransfersFailed":1,"TransfersSkipped":0,"details":"sig=secret"}'
         $Message = try { Invoke-AzureCopyUtility -StorageUri "https://example.invalid/?sig=secret" -FilePath "test.bin" -Resource "resource" -WindowStyle NoNewWindow } catch { $_.Exception.Message }
-        $Message | Should Match "^AzCopyDiagnostics; exitCode=7; status=Failed; total=1; completed=0; failed=1; skipped=0; category=ExitCode; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+; httpStatus=None; errorCode=Unknown; failedPhase=Unknown; sasExpiryMinutesRemaining=Unknown; sasStartOffsetSeconds=Unknown; authDetail=Unknown; destHostKind=other$"
+        $Message | Should Match "^AzCopyDiagnostics; exitCode=7; status=Failed; total=1; completed=0; failed=1; skipped=0; category=ExitCode; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+; httpStatus=None; errorCode=Unknown; failedPhase=Unknown; sasExpiryMinutesRemaining=Unknown; sasStartOffsetSeconds=Unknown; authDetail=Unknown; destHostKind=other; sasParams=sig;"
         $Message | Should Not Match "secret"
     }
 
@@ -77,7 +77,7 @@ Describe "AzCopy transfer verification" {
         [System.IO.File]::WriteAllBytes($File, [byte[]](1, 2, 3))
         $Expiry = [uri]::EscapeDataString([DateTimeOffset]::UtcNow.AddMinutes(90).ToString("o"))
         $Message = try { Invoke-AzureCopyUtility -StorageUri "https://privateaccount.blob.core.windows.net/c/blob?se=$Expiry&sig=secret" -FilePath $File -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
-        $Message | Should Match "AzCopyDiagnostics; exitCode=1; status=Failed; total=1; completed=0; failed=0; skipped=0; category=ExitCode; version=Unknown; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=.*AZCOPY_AUTO_LOGIN_TYPE.*; planFiles=1; logFiles=1; httpStatus=403; errorCode=AuthorizationPermissionMismatch; failedPhase=Upload; sasExpiryMinutesRemaining=8[89]; sasStartOffsetSeconds=Unknown; authDetail=SignatureMismatch; destHostKind=blob.core.windows.net; fileSizeBytes=3$"
+        $Message | Should Match "AzCopyDiagnostics; exitCode=1; status=Failed; total=1; completed=0; failed=0; skipped=0; category=ExitCode; version=Unknown; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=.*AZCOPY_AUTO_LOGIN_TYPE.*; planFiles=1; logFiles=1; httpStatus=403; errorCode=AuthorizationPermissionMismatch; failedPhase=Upload; sasExpiryMinutesRemaining=8[89]; sasStartOffsetSeconds=Unknown; authDetail=SignatureMismatch; destHostKind=blob.core.windows.net; fileSizeBytes=3; sasParams=se,sig;"
         $Message | Should Not Match "secret|abc123|C:\\Users|storage.example|opaque|shared-secret"
         $Message | Should Not Match "privateaccount|(?:^|; )detail=|server rejected"
         (Test-AzCopyDiagnosticRecord -Message $Message) | Should Be $true
@@ -88,8 +88,8 @@ Describe "AzCopy transfer verification" {
         Mock Invoke-WebRequest { throw "Unexpected AzCopy download" }
         $First = Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden -Verbose 4>&1
         $Second = Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden -Verbose 4>&1
-        $First[0].Message | Should Match "status=Success"
-        $Second[0].Message | Should Match "status=Success"
+        $First[1].Message | Should Match "status=Success"
+        $Second[1].Message | Should Match "status=Success"
         Assert-MockCalled Start-Process -Times 2 -Scope It
         Assert-MockCalled Invoke-WebRequest -Times 0 -Scope It
     }
@@ -119,10 +119,11 @@ Describe "AzCopy transfer verification" {
             $Result | Add-Member ScriptMethod Dispose {}
             return $Result
         }
-        $Output = @(Invoke-AzureCopyUtility -StorageUri 'https://account.blob.core.windows.net/c/blob?sig=original' -FilePath 'test.bin' -Resource 'same-resource' -WindowStyle Hidden -Verbose 4>&1)
+        $Output = @(Invoke-AzureCopyUtility -StorageUri 'https://account.blob.core.windows.net/c/blob?sig=original' -FilePath 'test.bin' -Resource 'same-resource' -WindowStyle Hidden -SasReceivedAt ([DateTimeOffset]::UtcNow.AddSeconds(-20)) -Verbose 4>&1)
         $script:ProcessCalls | Should Be 2
         $script:ProcessArguments[1] | Should Match 'sig=fresh'
         ($Output | Out-String) | Should Match 'AzCopyAttempt; attempt=1; httpStatus=403; errorCode=AuthenticationFailed; authDetail=SignatureMismatch'
+        ($Output | Out-String) | Should Match 'sasUriAgeSeconds=2[0-9]'
         ($Output | Out-String) | Should Not Match 'secret|sig=|account\.blob'
         Assert-MockCalled Invoke-AzureStorageBlobUploadRenew -Times 1 -Exactly -Scope It -ParameterFilter { $Resource -eq 'same-resource' }
     }
@@ -136,7 +137,7 @@ Describe "AzCopy transfer verification" {
             Set-Content -Path (Join-Path $Extracted "AzCopy.exe") -Value "mock"
         }
         $Output = Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden -Verbose 4>&1
-        $Output[0].Message | Should Match "status=Success"
+        $Output[1].Message | Should Match "status=Success"
         Assert-MockCalled Invoke-WebRequest -Times 1 -Scope It
         Assert-MockCalled Expand-Archive -Times 1 -Scope It
         @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter "AzCopyDownload_*").Count | Should Be 0
@@ -205,6 +206,28 @@ Describe "AzCopy transfer verification" {
         Test-AzCopyDiagnosticRecord -Message 'AzCopyDiagnostics; status=Failed; category=ExitCode; authDetail=secret' | Should Be $false
     }
 
+    It "reports only allowlisted SAS shape and never query values or unknown names" {
+        $Shape = Get-AzCopySasShape -StorageUri 'https://account.blob.core.windows.net/c/space%20name?sv=1&se=2020&sig=a%2Bb%3D&secret=private' -AgeSeconds '3' -SameAsPrevious 'False'
+        $Shape.sasParams | Should Be 'se,sig,sv'
+        $Shape.otherParams | Should Be '1'
+        $Shape.sigPresent | Should Be 'True'
+        $Shape.sigLength | Should Be '4'
+        $Shape.uriHasQuery | Should Be 'True'
+        $Shape.uriPathSegments | Should Be '2'
+        $Shape.uriFileNameKind | Should Be 'HasSpaceOrReserved'
+        $Shape.sasUriAgeSeconds | Should Be '3'
+        ($Shape | Out-String) | Should Not Match 'private|secret|account|a\+b'
+        $Shape = Get-AzCopySasShape -StorageUri 'https://account.blob.core.windows.net/c/%C3%A9?sig=one&sig=two' -AgeSeconds 'Unknown' -SameAsPrevious 'Unknown'
+        $Shape.uriFileNameKind | Should Be 'NonAscii'
+        $Shape.sigLength | Should Be 'Unknown'
+        $Shape = Get-AzCopySasShape -StorageUri 'https://account.blob.core.windows.net/c/' -AgeSeconds 'Unknown' -SameAsPrevious 'Unknown'
+        $Shape.sasParams | Should Be 'none'
+        $Shape.sigPresent | Should Be 'False'
+        $Shape.uriHasQuery | Should Be 'False'
+        $Shape.uriFileNameKind | Should Be 'Unknown'
+        Test-AzCopyDiagnosticRecord -Message 'AzCopyDiagnostics; status=Failed; category=ExitCode; sasParams=sig,secret' | Should Be $false
+    }
+
 }
 
 Describe "AzCopy authentication retries" {
@@ -223,6 +246,7 @@ Describe "AzCopy authentication retries" {
             $script:RenewCount++
             return "https://account.blob.core.windows.net/c/blob?sig=fresh$script:RenewCount"
         }
+        Mock Invoke-AzureStorageBlobUpload {}
         Mock Start-Sleep { $script:Waits += $Seconds }
         $script:Arguments = @{ StorageUri = 'https://account.blob.core.windows.net/c/blob?sig=initial'; FilePath = 'missing'; Resource = 'specific-file-resource'; WindowStyle = 'Hidden' }
     }
@@ -238,17 +262,19 @@ Describe "AzCopy authentication retries" {
         ($script:Waits -join ',') | Should Be '5,15'
         ($script:SeenUris -join ',') | Should Be 'https://account.blob.core.windows.net/c/blob?sig=initial,https://account.blob.core.windows.net/c/blob?sig=fresh1,https://account.blob.core.windows.net/c/blob?sig=fresh2'
         Assert-MockCalled Invoke-AzureStorageBlobUploadRenew -Times 2 -Exactly -Scope It -ParameterFilter { $Resource -eq 'specific-file-resource' }
-        $Output.Count | Should Be 3
-        $Output[0].Message | Should Be 'AzCopyAttempt; attempt=1; httpStatus=403; errorCode=AuthenticationFailed; authDetail=SignatureMismatch; sasStartOffsetSeconds=-20'
-        $Output[2].Message | Should Be 'AzCopyAttempt; attempt=3; httpStatus=None; errorCode=Unknown; authDetail=Unknown; sasStartOffsetSeconds=Unknown'
+        $Attempts = @($Output | Where-Object { $_.Message -like 'AzCopyAttempt;*' })
+        $Attempts.Count | Should Be 3
+        $Attempts[0].Message | Should Be 'AzCopyAttempt; attempt=1; httpStatus=403; errorCode=AuthenticationFailed; authDetail=SignatureMismatch; sasStartOffsetSeconds=-20'
+        $Attempts[2].Message | Should Be 'AzCopyAttempt; attempt=3; httpStatus=None; errorCode=Unknown; authDetail=Unknown; sasStartOffsetSeconds=Unknown'
         ($Output | Out-String) | Should Not Match 'sig=|fresh|initial'
     }
-    It "stops after four retries and throws the final safe failure" {
-        $Message = try { Invoke-AzureCopyUtility @script:Arguments } catch { $_.Exception.Message }
-        $Message | Should Be $script:Failure
+    It "uses a fresh SAS for one native fallback after four retries" {
+        $Output = @(Invoke-AzureCopyUtility @script:Arguments -Verbose 4>&1)
         $script:AttemptCount | Should Be 5
-        $script:RenewCount | Should Be 4
+        $script:RenewCount | Should Be 5
         ($script:Waits -join ',') | Should Be '5,15,30,60'
+        Assert-MockCalled Invoke-AzureStorageBlobUpload -Times 1 -Exactly -Scope It -ParameterFilter { $StorageUri -eq 'https://account.blob.core.windows.net/c/blob?sig=fresh5' -and $Resource -eq 'specific-file-resource' }
+        ($Output | Out-String) | Should Match 'AzCopyFallback; attempted=True; outcome=Success'
     }
     It "does not retry unrelated failures" {
         $script:Failure = 'AzCopyDiagnostics; status=Failed; category=ExitCode; httpStatus=403; errorCode=AuthorizationFailure'
@@ -260,17 +286,59 @@ Describe "AzCopy authentication retries" {
     It "fails closed if renewal returns a stale or different-blob SAS" {
         Mock Invoke-AzureStorageBlobUploadRenew { return 'https://account.blob.core.windows.net/c/other?sig=secret' }
         $Message = try { Invoke-AzureCopyUtility @script:Arguments } catch { $_.Exception.Message }
-        $Message | Should Be 'AzCopyDiagnostics; status=Failed; category=RenewalFailed'
+        $Message | Should Be 'AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=DifferentBlob'
         $script:AttemptCount | Should Be 1
         Mock Invoke-AzureStorageBlobUploadRenew { return 'https://account.blob.core.windows.net/c/blob?sig=initial' }
         $Message = try { Invoke-AzureCopyUtility @script:Arguments } catch { $_.Exception.Message }
-        $Message | Should Be 'AzCopyDiagnostics; status=Failed; category=RenewalFailed'
+        $Message | Should Be 'AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Unchanged'
+        Mock Invoke-AzureStorageBlobUploadRenew { return 'https://account.blob.core.windows.net/c/blob?other=value&sig=initial' }
+        $Message = try { Invoke-AzureCopyUtility @script:Arguments } catch { $_.Exception.Message }
+        $Message | Should Be 'AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Unchanged'
+        Mock Invoke-AzureStorageBlobUploadRenew { return 'https://account.blob.core.windows.net/c/blob?notasig=secret' }
+        $Message = try { Invoke-AzureCopyUtility @script:Arguments } catch { $_.Exception.Message }
+        $Message | Should Be 'AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=Missing'
     }
     It "sanitizes renewal errors without launching another attempt" {
         Mock Invoke-AzureStorageBlobUploadRenew { throw 'sig=secret' }
         $Message = try { Invoke-AzureCopyUtility @script:Arguments } catch { $_.Exception.Message }
-        $Message | Should Be 'AzCopyDiagnostics; status=Failed; category=RenewalFailed'
+        $Message | Should Be 'AzCopyDiagnostics; status=Failed; category=RenewalFailed; renewalReason=RequestFailed'
         $script:AttemptCount | Should Be 1
+    }
+    It "falls back after an initial renewal error using a subsequent fresh SAS" {
+        Mock Invoke-AzureStorageBlobUploadRenew {
+            $script:RenewCount++
+            if ($script:RenewCount -eq 1) { throw 'secret renewal error' }
+            return 'https://account.blob.core.windows.net/c/blob?sig=fallback'
+        }
+        $Output = @(Invoke-AzureCopyUtility @script:Arguments -Verbose 4>&1)
+        $script:AttemptCount | Should Be 1
+        $script:RenewCount | Should Be 2
+        ($Output | Out-String) | Should Match 'renewalReason=RequestFailed'
+        ($Output | Out-String) | Should Match 'AzCopyFallback; attempted=True; outcome=Success'
+        ($Output | Out-String) | Should Not Match 'secret|sig='
+        Assert-MockCalled Invoke-AzureStorageBlobUpload -Times 1 -Exactly -Scope It -ParameterFilter { $StorageUri -eq 'https://account.blob.core.windows.net/c/blob?sig=fallback' }
+    }
+    It "throws a sanitized error when the native fallback fails" {
+        Mock Invoke-AzureStorageBlobUpload { throw 'sig=secret' }
+        $Messages = @(try { Invoke-AzureCopyUtility @script:Arguments -Verbose 4>&1 } catch { $_.Exception.Message })
+        ($Messages | Out-String) | Should Match 'AzCopyFallback; attempted=True; outcome=Failed'
+        ($Messages | Out-String) | Should Match 'category=NativeFallbackFailed'
+        ($Messages | Out-String) | Should Not Match 'sig=secret'
+        Assert-MockCalled Invoke-AzureStorageBlobUpload -Times 1 -Exactly -Scope It
+    }
+    It "compares the prior file SAS without retaining it in diagnostics" {
+        $script:AzCopyPreviousFileUriHash = $null
+        $script:AzCopyPreviousFileResource = $null
+        $script:Comparisons = @()
+        Mock Invoke-AzureCopyUtilityAttempt { $script:Comparisons += $SameAsPrevious }
+        $null = Invoke-AzureCopyUtility @script:Arguments
+        $script:Arguments.Resource = 'second-file'
+        $null = Invoke-AzureCopyUtility @script:Arguments
+        $script:Arguments.Resource = 'third-file'
+        $script:Arguments.StorageUri = 'https://account.blob.core.windows.net/c/blob?sig=different'
+        $null = Invoke-AzureCopyUtility @script:Arguments
+        ($script:Comparisons -join ',') | Should Be 'Unknown,True,False'
+        $script:AzCopyPreviousFileUriHash | Should Not Match 'sig=|different'
     }
 }
 
@@ -298,6 +366,53 @@ Describe "Intune content processing" {
         Invoke-AzureStorageBlobUploadRenew -Resource $script:Resource | Should Be "renewed"
         Assert-MockCalled Invoke-MSGraphOperation -Times 1 -ParameterFilter { $Post -and $Resource -eq "$($script:Resource)/renewUpload" }
         Assert-MockCalled Invoke-MSGraphOperation -Times 1 -ParameterFilter { $Get -and $Resource -eq $script:Resource }
+    }
+    It "reports safe file state and expiration without returning Graph fields" {
+        Mock Invoke-MSGraphOperation { [pscustomobject]@{ uploadState = 'azureStorageUriRequestSuccess'; azureStorageUriExpirationDateTime = [DateTimeOffset]::UtcNow.AddMinutes(30).ToString('o'); azureStorageUri = 'sig=secret' } }
+        $Record = Get-AzCopyIntuneFileState -Resource $script:Resource -Phase 'Before' -Attempt 1
+        $Record | Should Match '^IntuneFileState; phase=Before; attempt=1; queryStatus=Success; uploadState=azureStorageUriRequestSuccess; expiryMinutesRemaining=2[89]$'
+        $Record | Should Not Match 'secret'
+        Mock Invoke-MSGraphOperation { throw 'sig=secret' }
+        $Record = Get-AzCopyIntuneFileState -Resource $script:Resource -Phase 'AfterFailure' -Attempt 1
+        $Record | Should Be 'IntuneFileState; phase=AfterFailure; attempt=1; queryStatus=Failed; uploadState=Unknown; expiryMinutesRemaining=Unknown'
+    }
+}
+
+Describe "Graph authentication control flow" {
+    It "fails renewal safely if authentication is absent" {
+        $OldHeader = $Global:AuthenticationHeader
+        $Global:AuthenticationHeader = $null
+        try {
+            $Message = try { Invoke-AzureStorageBlobUploadRenew -Resource 'deviceAppManagement/mobileApps/test/files/test' -WarningAction SilentlyContinue } catch { $_.Exception.Message }
+            $Message | Should Be 'SAS URI renewal request did not complete'
+        }
+        finally { $Global:AuthenticationHeader = $OldHeader }
+    }
+}
+
+Describe "AzCopy native fallback integration" {
+    It "returns success only after native chunks and finalization succeed" {
+        $OldAccessToken = $Global:AccessToken
+        $Global:AccessToken = @{ ExpiresOn = [DateTimeOffset]::UtcNow.AddHours(1) }
+        try {
+            $script:RenewCount = 0
+            $File = Join-Path $TestDrive 'content.bin'
+            [IO.File]::WriteAllBytes($File, [byte[]](1, 2, 3))
+            Mock Invoke-AzureCopyUtilityAttempt { throw 'AzCopyDiagnostics; status=Failed; category=ExitCode; httpStatus=403; errorCode=AuthenticationFailed' }
+            Mock Invoke-AzureStorageBlobUploadRenew {
+                $script:RenewCount++
+                if ($script:RenewCount -eq 1) { throw 'renewal failed' }
+                'https://account.blob.core.windows.net/c/blob?sig=fresh'
+            }
+            Mock Invoke-AzureStorageBlobUploadChunk {}
+            Mock Invoke-AzureStorageBlobUploadFinalize {}
+            Mock Start-Sleep {}
+            $Output = @(Invoke-AzureCopyUtility -StorageUri 'https://account.blob.core.windows.net/c/blob?sig=initial' -FilePath $File -Resource 'file-resource' -WindowStyle Hidden -Verbose 4>&1)
+            ($Output | Out-String) | Should Match 'AzCopyFallback; attempted=True; outcome=Success'
+            Assert-MockCalled Invoke-AzureStorageBlobUploadChunk -Times 1 -Exactly -Scope It -ParameterFilter { $StorageUri -eq 'https://account.blob.core.windows.net/c/blob?sig=fresh' }
+            Assert-MockCalled Invoke-AzureStorageBlobUploadFinalize -Times 1 -Exactly -Scope It -ParameterFilter { $StorageUri -eq 'https://account.blob.core.windows.net/c/blob?sig=fresh' }
+        }
+        finally { $Global:AccessToken = $OldAccessToken }
     }
 }
 
@@ -343,6 +458,27 @@ Describe "Public content commit gates" {
         Assert-MockCalled Invoke-AzureStorageBlobUpload -Times 0 -Scope It
         Assert-MockCalled Invoke-MSGraphOperation -Times 0 -Scope It -ParameterFilter { $Post -and $Resource -match '/commit$' }
         Test-Path $script:Expanded | Should Be $false
+    }
+
+    It "commits after a successful verified native fallback" {
+        Mock Invoke-AzureCopyUtility { Invoke-AzCopyNativeFallback -Resource $Resource -StorageUri $StorageUri -FilePath $FilePath }
+        Mock Get-AzCopyRenewedUri { 'fresh-uri' }
+        $Parameters = @{ FilePath = $script:Package; DisplayName = 'app'; Description = 'app'; Publisher = 'app'; InstallCommandLine = 'install'; UninstallCommandLine = 'uninstall'; InstallExperience = 'system'; RestartBehavior = 'suppress'; DetectionRule = @([ordered]@{ test = 'value' }); UseAzCopy = $true }
+        $App = Add-IntuneWin32App @Parameters
+        $App.id | Should Be $script:AppId
+        Assert-MockCalled Invoke-AzureStorageBlobUpload -Times 1 -Exactly -Scope It -ParameterFilter { $StorageUri -eq 'fresh-uri' }
+        Assert-MockCalled Invoke-MSGraphOperation -Times 1 -Exactly -Scope It -ParameterFilter { $Post -and $Resource -match '/commit$' }
+    }
+
+    It "never commits when the native fallback fails" {
+        Mock Invoke-AzureCopyUtility { Invoke-AzCopyNativeFallback -Resource $Resource -StorageUri $StorageUri -FilePath $FilePath }
+        Mock Get-AzCopyRenewedUri { 'fresh-uri' }
+        Mock Invoke-AzureStorageBlobUpload { throw 'secret' }
+        $Parameters = @{ FilePath = $script:Package; DisplayName = 'app'; Description = 'app'; Publisher = 'app'; InstallCommandLine = 'install'; UninstallCommandLine = 'uninstall'; InstallExperience = 'system'; RestartBehavior = 'suppress'; DetectionRule = @([ordered]@{ test = 'value' }); UseAzCopy = $true }
+        $Message = try { Add-IntuneWin32App @Parameters } catch { $_.Exception.Message }
+        $Message | Should Match 'category=NativeFallbackFailed'
+        $Message | Should Not Match 'secret'
+        Assert-MockCalled Invoke-MSGraphOperation -Times 0 -Exactly -Scope It -ParameterFilter { $Post -and $Resource -match '/commit$' }
     }
 
     It "does not patch the content version after commit processing fails" {
