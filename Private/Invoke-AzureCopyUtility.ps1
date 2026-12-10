@@ -57,31 +57,70 @@ function Get-AzCopyRuntimeDiagnostics {
     }
 }
 
-function ConvertTo-AzCopySafeDetail {
-    param([string[]]$Lines)
+function Get-AzCopyFailureSignals {
+    param([string[]]$Lines, [string]$StorageUri, [string]$FilePath)
 
-    $SelectedLines = @($Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 8 | ForEach-Object {
-        $Line = [string]$_
-        if ($Line.Length -gt 2000) { $Line.Substring(0, 2000) } else { $Line }
-    })
-    $Text = $SelectedLines -join " | "
-    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-
-    $Text = [regex]::Replace($Text, '\x1B\[[0-?]*[ -/]*[@-~]', '')
-    $Text = [regex]::Replace($Text, '[\x00-\x1F\x7F]+', '')
-    $Text = [regex]::Replace($Text, '(?i)\bhttps?://[^\s"''<>]+', '[url]')
-    $Text = [regex]::Replace($Text, '\?[^\s"''<>]+', '[query]')
-    $Text = [regex]::Replace($Text, '(?i)\bBearer\s+[^\s,;]+', 'Bearer [redacted]')
-    $Text = [regex]::Replace($Text, '(?i)\b(sig|token|access[_ -]?token|password|secret|credential|authorization|signature|shared[_ -]?key|encryption[_ -]?key|mac[_ -]?key|client[_ -]?secret)\s*[=:]\s*[^;\s,]+', '$1=[redacted]')
-    $Text = [regex]::Replace($Text, '(["''])(?:[A-Z]:\\|\\\\)[^"''\r\n]*\1', '[path]')
-    $Text = [regex]::Replace($Text, '(?i)(?:[A-Z]:\\|\\\\)[^"''<>|,;]*\.[A-Z0-9]{1,10}\b', '[path]')
-    $Text = [regex]::Replace($Text, '(?<!\w)(?:[A-Z]:\\|\\\\)[^\s"''<>|,;]+', '[path]')
-    $Text = [regex]::Replace($Text, '(?<![\w:])/(?:[^/\s]+/)*[^;\r\n"''<>|,]*\.[A-Z0-9]{1,10}\b', '[path]')
-    $Text = [regex]::Replace($Text, '(?<![\w:])/(?:[^/\s"''<>|,;]+/)*[^/\s"''<>|,;]+', '[path]')
-    $Text = [regex]::Replace($Text, '[;|]+', ',')
-    $Text = [regex]::Replace($Text, '\s+', ' ').Trim()
-    if ($Text.Length -gt 600) { $Text = $Text.Substring(0, 600) }
-    return $Text
+    $Signals = [ordered]@{
+        httpStatus = "None"; errorCode = "Unknown"; failedPhase = "Unknown"
+        sasExpiryMinutesRemaining = "Unknown"; destHostKind = "Unknown"
+    }
+    $Codes = @("AuthenticationFailed", "AuthorizationFailure", "AuthorizationPermissionMismatch",
+        "AuthorizationSourceIPMismatch", "ServerBusy", "InternalError", "OperationTimedOut",
+        "BlobAlreadyExists", "ContainerNotFound", "ContainerBeingDeleted", "ResourceNotFound",
+        "ConditionNotMet", "RequestBodyTooLarge", "InvalidBlobOrBlock", "InvalidHeaderValue",
+        "InvalidInput", "InvalidQueryParameterValue", "InvalidUri", "SasTokenExpired",
+        "NetworkError", "DnsFailure", "TlsFailure", "Timeout")
+    $ExplicitErrorCode = $false
+    foreach ($Line in $Lines) {
+        if ($Line -match '(?i)\b(?:RESPONSE\s+Status|Status\s+Code)\s*[:=]\s*([1-5][0-9]{2})\b') {
+            $Code = $Matches[1]
+            if ($Signals.httpStatus -eq "None" -or ([int]$Signals.httpStatus -lt 400 -and [int]$Code -ge 400)) {
+                $Signals.httpStatus = $Code
+            }
+        }
+        if (-not $ExplicitErrorCode) {
+            foreach ($Code in $Codes) {
+                if ($Line -match ('(?i)\b(?:x-ms-error-code|error\s*code|code)\s*[:=]\s*[\["'']?' + [regex]::Escape($Code) + '\b|<Code>\s*' + [regex]::Escape($Code) + '\s*</Code>')) {
+                    $Signals.errorCode = $Code
+                    $ExplicitErrorCode = $true
+                    break
+                }
+            }
+            if ($Signals.errorCode -eq "Unknown" -and $Line -match '(?i)\b(?:error|failed|failure|ERR)\b') {
+                if ($Line -match '(?i)\b(?:dns|no such host|name resolution)\b') { $Signals.errorCode = "DnsFailure" }
+                elseif ($Line -match '(?i)\b(?:tls|ssl|certificate)\b') { $Signals.errorCode = "TlsFailure" }
+                elseif ($Line -match '(?i)\b(?:timeout|timed out|deadline exceeded)\b') { $Signals.errorCode = "Timeout" }
+                elseif ($Line -match '(?i)\b(?:connection refused|connection reset|network unreachable)\b') { $Signals.errorCode = "NetworkError" }
+            }
+        }
+        if ($Signals.failedPhase -eq "Unknown" -and $Line -match '(?i)\b(?:error|failed|failure|ERR)\b') {
+            if ($Line -match '(?i)\b(?:finaliz\w*|commit(?:ting)?)\b') { $Signals.failedPhase = "Finalize" }
+            elseif ($Line -match '(?i)\b(?:upload\w*|transfer\w*)\b') { $Signals.failedPhase = "Upload" }
+            elseif ($Line -match '(?i)\b(?:enumerat\w*)\b') { $Signals.failedPhase = "Enumerate" }
+            elseif ($Line -match '(?i)\b(?:scan\w*)\b') { $Signals.failedPhase = "Scan" }
+        }
+    }
+    try {
+        $Uri = [uri]$StorageUri
+        if ($Uri.IsAbsoluteUri -and $Uri.Host) {
+            $Signals.destHostKind = if ($Uri.Host.EndsWith(".blob.core.windows.net", [StringComparison]::OrdinalIgnoreCase)) { "blob.core.windows.net" } else { "other" }
+            $ExpiryValues = @($Uri.Query.TrimStart('?').Split('&') | Where-Object { $_ -match '(?i)^se=' })
+            if ($ExpiryValues.Count -eq 1) {
+                $Expiry = [DateTimeOffset]::MinValue
+                $Value = [uri]::UnescapeDataString($ExpiryValues[0].Substring(3))
+                if ([DateTimeOffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$Expiry)) {
+                    $Signals.sasExpiryMinutesRemaining = [string][long][Math]::Floor(($Expiry.ToUniversalTime() - [DateTimeOffset]::UtcNow).TotalMinutes)
+                }
+            }
+        }
+    }
+    catch { }
+    try {
+        $Item = Get-Item -LiteralPath $FilePath -ErrorAction Stop
+        if (-not $Item.PSIsContainer -and $Item.Length -ge 0) { $Signals.fileSizeBytes = [string]$Item.Length }
+    }
+    catch { }
+    return $Signals
 }
 
 function Test-AzCopyDiagnosticRecord {
@@ -106,9 +145,12 @@ function Test-AzCopyDiagnosticRecord {
             "exeExists" { if ($Value -notin @("True", "False")) { return $false } }
             "priorProcess" { if ($Value -notin @("True", "False", "Unknown")) { return $false } }
             "azcopyEnv" { if ($Value -notmatch '^(?:none|AZCOPY_[A-Z0-9_]+(?:,AZCOPY_[A-Z0-9_]+)*)$') { return $false } }
-            "detail" {
-                if ($Value.Length -gt 600 -or $Value -match '[\x00-\x1F\x7F;|]') { return $false }
-            }
+            "httpStatus" { if ($Value -notmatch '^(?:None|[1-5][0-9]{2})$') { return $false } }
+            "errorCode" { if ($Value -cnotin @("AuthenticationFailed", "AuthorizationFailure", "AuthorizationPermissionMismatch", "AuthorizationSourceIPMismatch", "ServerBusy", "InternalError", "OperationTimedOut", "BlobAlreadyExists", "ContainerNotFound", "ContainerBeingDeleted", "ResourceNotFound", "ConditionNotMet", "RequestBodyTooLarge", "InvalidBlobOrBlock", "InvalidHeaderValue", "InvalidInput", "InvalidQueryParameterValue", "InvalidUri", "SasTokenExpired", "NetworkError", "DnsFailure", "TlsFailure", "Timeout", "Unknown")) { return $false } }
+            "failedPhase" { if ($Value -cnotin @("Scan", "Enumerate", "Upload", "Finalize", "Unknown")) { return $false } }
+            "sasExpiryMinutesRemaining" { if ($Value -notmatch '^(?:-?\d+|Unknown)$') { return $false } }
+            "fileSizeBytes" { if ($Value -notmatch '^\d+$') { return $false } }
+            "destHostKind" { if ($Value -cnotin @("blob.core.windows.net", "other", "Unknown")) { return $false } }
             default { return $false }
         }
     }
@@ -173,7 +215,6 @@ function Invoke-AzureCopyUtility {
         }
         $AzCopyPath = Join-Path $AzCopyDirectory "AzCopy.exe"
         $RuntimeDetails = Get-AzCopyRuntimeDiagnostics -AzCopyPath $AzCopyPath
-        $DetailLines = New-Object 'System.Collections.Generic.List[string]'
         $OutputPath = [System.IO.Path]::GetTempFileName()
         $ErrorPath = [System.IO.Path]::GetTempFileName()
         $StartArgs = @{
@@ -213,39 +254,9 @@ function Invoke-AzureCopyUtility {
                 if ($Record.MessageType -eq "EndOfJob") {
                     $Summary = ConvertFrom-Json -InputObject $Record.MessageContent -ErrorAction Stop
                 }
-                elseif ($Record.MessageType -in @("Error", "Warning") -and $Record.MessageContent) {
-                    if ($DetailLines.Count -eq 8) { $DetailLines.RemoveAt(0) }
-                    $DetailLines.Add([string]$Record.MessageContent)
-                }
             }
             catch { continue }
         }
-        foreach ($Candidate in @($Summary.ErrorMsg) + @($Summary.FailedTransfers | ForEach-Object { if ($_.ErrorCode) { "transfer error code $($_.ErrorCode)" } })) {
-            if (-not [string]::IsNullOrWhiteSpace([string]$Candidate)) {
-                if ($DetailLines.Count -eq 8) { $DetailLines.RemoveAt(0) }
-                $DetailLines.Add([string]$Candidate)
-            }
-        }
-        foreach ($Line in [System.IO.File]::ReadLines($ErrorPath)) {
-            if (-not [string]::IsNullOrWhiteSpace($Line)) {
-                if ($DetailLines.Count -eq 8) { $DetailLines.RemoveAt(0) }
-                $DetailLines.Add($Line)
-            }
-        }
-        if ($Summary.JobID -match '^[0-9a-fA-F-]{36}$') {
-            $LogDirectory = if ([string]::IsNullOrWhiteSpace($env:AZCOPY_LOG_LOCATION)) { Join-Path $env:USERPROFILE ".azcopy" } else { $env:AZCOPY_LOG_LOCATION }
-            $JobLogPath = Join-Path $LogDirectory ($Summary.JobID + ".log")
-            if (Test-Path -LiteralPath $JobLogPath -PathType Leaf) {
-                foreach ($Line in [System.IO.File]::ReadLines($JobLogPath)) {
-                    if ($Line -match '(?i)\b(ERR|FAIL|ERROR)\b') {
-                        if ($DetailLines.Count -eq 8) { $DetailLines.RemoveAt(0) }
-                        $DetailLines.Add($Line)
-                        if ($DetailLines.Count -ge 5) { break }
-                    }
-                }
-            }
-        }
-        $SafeDetail = ConvertTo-AzCopySafeDetail -Lines @($DetailLines)
         $Fields = @("exitCode=$ExitCode")
         $Counts = @{}
         foreach ($Pair in @(@("total", "TotalTransfers"), @("completed", "TransfersCompleted"), @("failed", "TransfersFailed"), @("skipped", "TransfersSkipped"))) {
@@ -270,10 +281,9 @@ function Invoke-AzureCopyUtility {
         $Fields += "azcopyEnv=$($RuntimeDetails.azcopyEnv)"
         $Fields += "planFiles=$($RuntimeDetails.planFiles)"
         $Fields += "logFiles=$($RuntimeDetails.logFiles)"
-        if ($SafeDetail) { $Fields += "detail=$SafeDetail" }
         $Diagnostic = "AzCopyDiagnostics; " + ($Fields -join "; ")
-        Write-Verbose -Message $Diagnostic
         if (-not $Succeeded) { throw $Diagnostic }
+        Write-Verbose -Message $Diagnostic
     }
     catch {
         $OriginalMessage = $_.Exception.Message
@@ -285,47 +295,70 @@ function Invoke-AzureCopyUtility {
             $FailureFields = @("status=Unknown", "category=StartFailed")
         }
         $ExistingNames = @($FailureFields | ForEach-Object { if ($_ -match '^([A-Za-z]+)=') { $Matches[1] } })
-        $DetailCandidates = New-Object 'System.Collections.Generic.List[string]'
-        if ($OriginalMessage -notlike "AzCopyDiagnostics;*") { $DetailCandidates.Add($OriginalMessage) }
+        $SignalLines = New-Object 'System.Collections.Generic.List[string]'
+        if ($OriginalMessage -notlike "AzCopyDiagnostics;*") { $SignalLines.Add($OriginalMessage.Substring(0, [Math]::Min(8192, $OriginalMessage.Length))) }
+        $JobId = $null
         foreach ($CapturePath in @($ErrorPath, $OutputPath)) {
             if ($CapturePath -and (Test-Path -LiteralPath $CapturePath -PathType Leaf)) {
                 try {
                     foreach ($Line in [System.IO.File]::ReadLines($CapturePath)) {
                         if ([string]::IsNullOrWhiteSpace($Line)) { continue }
+                        $Candidate = $Line.Substring(0, [Math]::Min(8192, $Line.Length))
                         try {
                             $Record = ConvertFrom-Json -InputObject $Line -ErrorAction Stop
                             if ($Record.MessageType -eq "EndOfJob" -and $Record.MessageContent) {
                                 $FailedSummary = ConvertFrom-Json -InputObject $Record.MessageContent -ErrorAction Stop
-                                foreach ($Candidate in @($FailedSummary.ErrorMsg) + @($FailedSummary.FailedTransfers | ForEach-Object { if ($_.ErrorCode) { "transfer error code $($_.ErrorCode)" } })) {
-                                    if (-not [string]::IsNullOrWhiteSpace([string]$Candidate)) {
-                                        if ($DetailCandidates.Count -eq 8) { $DetailCandidates.RemoveAt(0) }
-                                        $DetailCandidates.Add([string]$Candidate)
+                                if ($FailedSummary.JobID -match '^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') { $JobId = $FailedSummary.JobID }
+                                $Candidate = [string]$FailedSummary.ErrorMsg
+                                foreach ($Transfer in $FailedSummary.FailedTransfers) {
+                                    if ($Transfer.ErrorCode -and $SignalLines.Count -lt 128) {
+                                        $SignalLines.Add(("error code=" + [string]$Transfer.ErrorCode).Substring(0, [Math]::Min(8192, ("error code=" + [string]$Transfer.ErrorCode).Length)))
                                     }
                                 }
                             }
-                            elseif ($Record.MessageType -in @("Error", "Warning") -and $Record.MessageContent) {
-                                if ($DetailCandidates.Count -eq 8) { $DetailCandidates.RemoveAt(0) }
-                                $DetailCandidates.Add(([string]$Record.MessageContent).Substring(0, [Math]::Min(2000, ([string]$Record.MessageContent).Length)))
-                            }
-                            elseif ($Record.MessageType -notin @("Progress", "Init", "EndOfJob")) {
-                                if ($DetailCandidates.Count -eq 8) { $DetailCandidates.RemoveAt(0) }
-                                $DetailCandidates.Add($Line.Substring(0, [Math]::Min(2000, $Line.Length)))
+                            elseif ($Record.MessageContent) {
+                                $Candidate = [string]$Record.MessageContent
+                                if ($Record.MessageType -eq "Init") {
+                                    if ($Candidate -match '(?i)\bJob\s+([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b') { $JobId = $Matches[1] }
+                                    else {
+                                        try {
+                                            $Init = ConvertFrom-Json -InputObject $Candidate -ErrorAction Stop
+                                            if ($Init.JobID -match '^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') { $JobId = $Init.JobID }
+                                        }
+                                        catch { }
+                                    }
+                                }
                             }
                         }
-                        catch {
-                            if ($DetailCandidates.Count -eq 8) { $DetailCandidates.RemoveAt(0) }
-                            $DetailCandidates.Add($Line.Substring(0, [Math]::Min(2000, $Line.Length)))
+                        catch { }
+                        if ($SignalLines.Count -lt 128 -and $Candidate -and $Candidate -match '(?i)status|code|error|fail|ERR|timeout|timed out|dns|tls') {
+                            $SignalLines.Add($Candidate.Substring(0, [Math]::Min(8192, $Candidate.Length)))
                         }
                     }
                 }
                 catch { }
             }
         }
-        $SafeDetail = ConvertTo-AzCopySafeDetail -Lines @($DetailCandidates)
-        if ($SafeDetail -and -not ($ExistingNames -contains "detail")) { $FailureFields += "detail=$SafeDetail" }
+        if ($JobId) {
+            $LogDirectory = if ([string]::IsNullOrWhiteSpace($env:AZCOPY_LOG_LOCATION)) { Join-Path $env:USERPROFILE ".azcopy" } else { $env:AZCOPY_LOG_LOCATION }
+            $JobLogPath = Join-Path $LogDirectory ($JobId + ".log")
+            try {
+                if (Test-Path -LiteralPath $JobLogPath -PathType Leaf) {
+                    foreach ($Line in [System.IO.File]::ReadLines($JobLogPath)) {
+                        if ($SignalLines.Count -ge 256) { break }
+                        if ($Line -match '(?i)status|code|error|fail|ERR|timeout|timed out|dns|tls') {
+                            $SignalLines.Add($Line.Substring(0, [Math]::Min(8192, $Line.Length)))
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
         foreach ($Name in @("version", "exeExists", "priorProcess", "azcopyEnv", "planFiles", "logFiles")) {
             if (-not ($ExistingNames -contains $Name)) { $FailureFields += "$Name=$($RuntimeDetails[$Name])" }
         }
+        $Signals = Get-AzCopyFailureSignals -Lines @($SignalLines) -StorageUri $StorageUri -FilePath $FilePath
+        foreach ($Name in $Signals.Keys) { $FailureFields += "$Name=$($Signals[$Name])" }
         $Diagnostic = "AzCopyDiagnostics; " + ($FailureFields -join "; ")
         Write-Verbose -Message $Diagnostic
         throw $Diagnostic

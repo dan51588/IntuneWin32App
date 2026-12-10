@@ -50,7 +50,7 @@ Describe "AzCopy transfer verification" {
     It "accepts a complete successful transfer and emits only safe diagnostics" {
         $Output = @(Invoke-AzureCopyUtility -StorageUri "https://example.invalid/?sig=secret" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden -Verbose 4>&1)
         $Output.Count | Should Be 1
-        $Output[0].Message | Should Match "^AzCopyDiagnostics; exitCode=0; status=Success; total=1; completed=1; failed=0; skipped=0; category=None; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=none; planFiles=\d+; logFiles=\d+; detail="
+        $Output[0].Message | Should Match "^AzCopyDiagnostics; exitCode=0; status=Success; total=1; completed=1; failed=0; skipped=0; category=None; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=none; planFiles=\d+; logFiles=\d+$"
         ($Output | Out-String) | Should Not Match "secret"
     }
 
@@ -58,11 +58,11 @@ Describe "AzCopy transfer verification" {
         $script:ExitCode = 7
         $script:Summary = '{"JobStatus":"Failed","TotalTransfers":1,"TransfersCompleted":0,"TransfersFailed":1,"TransfersSkipped":0,"details":"sig=secret"}'
         $Message = try { Invoke-AzureCopyUtility -StorageUri "https://example.invalid/?sig=secret" -FilePath "test.bin" -Resource "resource" -WindowStyle NoNewWindow } catch { $_.Exception.Message }
-        $Message | Should Match "^AzCopyDiagnostics; exitCode=7; status=Failed; total=1; completed=0; failed=1; skipped=0; category=ExitCode; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+; detail="
+        $Message | Should Match "^AzCopyDiagnostics; exitCode=7; status=Failed; total=1; completed=0; failed=1; skipped=0; category=ExitCode; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+; httpStatus=None; errorCode=Unknown; failedPhase=Unknown; sasExpiryMinutesRemaining=Unknown; destHostKind=other$"
         $Message | Should Not Match "secret"
     }
 
-    It "adds bounded redacted error context and safe runtime metadata" {
+    It "extracts only allowlisted signals from the failed job log" {
         $script:ExitCode = 1
         $script:Summary = '{"JobID":"33333333-3333-3333-3333-333333333333","JobStatus":"Failed","TotalTransfers":"1","TransfersCompleted":"0","TransfersFailed":"0","TransfersSkipped":"0","FailedTransfers":[{"ErrorCode":"403"}]}'
         $script:ErrorOutput = "ERROR request failed https://storage.example/container/blob?sv=secret&sig=secret C:\Users\alice\content.bin ?opaque=opaque-secret token=abc123 SharedKey=shared-secret" + [char]0 + ("x" * 1000)
@@ -71,12 +71,14 @@ Describe "AzCopy transfer verification" {
         $env:AZCOPY_LOG_LOCATION = Join-Path $TestDrive "logs"
         New-Item -ItemType Directory -Force -Path $env:AZCOPY_JOB_PLAN_LOCATION, $env:AZCOPY_LOG_LOCATION | Out-Null
         Set-Content -Path (Join-Path $env:AZCOPY_JOB_PLAN_LOCATION "old.plan") -Value "stale"
-        Set-Content -Path (Join-Path $env:AZCOPY_LOG_LOCATION "33333333-3333-3333-3333-333333333333.log") -Value "INFO: started`nERR: server rejected https://storage.example/container/blob?sig=secret"
-        $Message = try { Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
-        $Message | Should Match "AzCopyDiagnostics; exitCode=1; status=Failed; total=1; completed=0; failed=0; skipped=0; category=ExitCode; version=Unknown; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=.*AZCOPY_AUTO_LOGIN_TYPE.*; planFiles=1; logFiles=1; detail="
+        Set-Content -Path (Join-Path $env:AZCOPY_LOG_LOCATION "33333333-3333-3333-3333-333333333333.log") -Value "INFO: started`nRESPONSE Status: 201 Created`nRESPONSE Status: 403 Forbidden`nX-Ms-Error-Code: [AuthorizationPermissionMismatch]`nERR: upload failed https://storage.example/container/blob?sig=secret"
+        $File = Join-Path $TestDrive "content.bin"
+        [System.IO.File]::WriteAllBytes($File, [byte[]](1, 2, 3))
+        $Expiry = [uri]::EscapeDataString([DateTimeOffset]::UtcNow.AddMinutes(90).ToString("o"))
+        $Message = try { Invoke-AzureCopyUtility -StorageUri "https://privateaccount.blob.core.windows.net/c/blob?se=$Expiry&sig=secret" -FilePath $File -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
+        $Message | Should Match "AzCopyDiagnostics; exitCode=1; status=Failed; total=1; completed=0; failed=0; skipped=0; category=ExitCode; version=Unknown; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=.*AZCOPY_AUTO_LOGIN_TYPE.*; planFiles=1; logFiles=1; httpStatus=403; errorCode=AuthorizationPermissionMismatch; failedPhase=Upload; sasExpiryMinutesRemaining=8[89]; destHostKind=blob.core.windows.net; fileSizeBytes=3$"
         $Message | Should Not Match "secret|abc123|C:\\Users|storage.example|opaque|shared-secret"
-        $Message | Should Match "server rejected"
-        ([regex]::Match($Message, 'detail=(.*)$').Groups[1].Value.Length) | Should BeLessThan 601
+        $Message | Should Not Match "privateaccount|detail=|server rejected"
         (Test-AzCopyDiagnosticRecord -Message $Message) | Should Be $true
         $Message | Should Not Match "MSI"
     }
@@ -115,20 +117,34 @@ Describe "AzCopy transfer verification" {
     It "rejects missing or malformed summaries" {
         $script:Summary = "sig=secret"
         $Message = try { Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
-        $Message | Should Match "^AzCopyDiagnostics; exitCode=0; status=Failed; category=Incomplete; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+; detail="
+        $Message | Should Match "^AzCopyDiagnostics; exitCode=0; status=Failed; category=Incomplete; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+; httpStatus=None; errorCode=Unknown; failedPhase=Unknown; sasExpiryMinutesRemaining=Unknown; destHostKind=Unknown$"
         $Message | Should Not Match "secret"
     }
 
     It "sanitizes process start errors" {
         Mock Start-Process { throw "sig=secret" }
         $Message = try { Invoke-AzureCopyUtility -StorageUri "uri" -FilePath "test.bin" -Resource "resource" -WindowStyle Hidden } catch { $_.Exception.Message }
-        $Message | Should Match "^AzCopyDiagnostics; status=Unknown; category=StartFailed; detail=sig=\[redacted\]; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+$"
+        $Message | Should Match "^AzCopyDiagnostics; status=Unknown; category=StartFailed; version=.*; exeExists=True; priorProcess=(True|False|Unknown); azcopyEnv=(?:none|AZCOPY_[A-Z0-9_,]+); planFiles=\d+; logFiles=\d+; httpStatus=None; errorCode=Unknown; failedPhase=Unknown; sasExpiryMinutesRemaining=Unknown; destHostKind=Unknown$"
+        $Message | Should Not Match 'secret|detail='
     }
 
-    It "redacts quoted paths with spaces, credentials and control characters" {
-        $Safe = ConvertTo-AzCopySafeDetail -Lines @('ERROR open "C:\Users\Alice Smith\package file.intunewin" and C:\Users\Alice Smith\other file.bin sig=secret Bearer abc123' + [char]0 + " failed")
-        $Safe | Should Match "ERROR open \[path\] and \[path\] sig=\[redacted\] Bearer \[redacted\] failed"
-        $Safe | Should Not Match "Alice|package file|other file|secret|abc123|[\x00-\x1F]"
+    It "rejects arbitrary diagnostic fields and handles invalid or expired SAS values" {
+        Test-AzCopyDiagnosticRecord -Message 'AzCopyDiagnostics; status=Failed; category=ExitCode; detail=secret' | Should Be $false
+        Test-AzCopyDiagnosticRecord -Message 'AzCopyDiagnostics; status=Failed; category=ExitCode; errorCode=secret' | Should Be $false
+        $Signals = Get-AzCopyFailureSignals -Lines @("ERROR upload failed Status Code: 503 secret", "error code=ArbitrarySecret") -StorageUri 'https://account.blob.core.windows.net/c?se=invalid&sig=secret' -FilePath 'missing'
+        $Signals.httpStatus | Should Be '503'
+        $Signals.errorCode | Should Be 'Unknown'
+        $Signals.failedPhase | Should Be 'Upload'
+        $Signals.sasExpiryMinutesRemaining | Should Be 'Unknown'
+        $Expired = [uri]::EscapeDataString([DateTimeOffset]::UtcNow.AddMinutes(-10).ToString("o"))
+        $Signals = Get-AzCopyFailureSignals -Lines @('ERR DNS lookup failed') -StorageUri "https://account.blob.core.windows.net/c?se=$Expired&sig=secret" -FilePath 'missing'
+        $Signals.errorCode | Should Be 'DnsFailure'
+        [long]$Signals.sasExpiryMinutesRemaining | Should BeLessThan 0
+        $Signals = Get-AzCopyFailureSignals -Lines @('ERR DNS lookup failed', 'X-Ms-Error-Code: [AuthenticationFailed]') -StorageUri 'invalid' -FilePath 'missing'
+        $Signals.errorCode | Should Be 'AuthenticationFailed'
+        $Signals = Get-AzCopyFailureSignals -Lines @() -StorageUri "https://account.blob.core.windows.net.evil.example/c?se=$Expired&se=$Expired" -FilePath 'missing'
+        $Signals.destHostKind | Should Be 'other'
+        $Signals.sasExpiryMinutesRemaining | Should Be 'Unknown'
     }
 
 }
@@ -250,6 +266,60 @@ Describe "Public content commit gates" {
         Assert-MockCalled Invoke-AzureCopyUtility -Times 1 -Scope It
         Assert-MockCalled Invoke-MSGraphOperation -Times 1 -Scope It -ParameterFilter { $Post -and $Resource -match '/commit$' }
         Assert-MockCalled Invoke-MSGraphOperation -Times 1 -Scope It -ParameterFilter { $Patch }
+    }
+
+    It "keeps consecutive apps' file resources, SAS, size and encryption metadata separate" {
+        $script:Sequence = 0
+        $script:Uploads = @()
+        $script:FileBodies = @()
+        $script:Commits = @()
+        Mock Get-IntuneWin32AppMetaData {
+            [pscustomobject]@{ ApplicationInfo = [pscustomobject]@{
+                FileName = "content.bin"; SetupFile = "setup.exe"; UnencryptedContentSize = 104857600
+                EncryptionInfo = [pscustomobject]@{ EncryptionKey = "key$($script:Sequence + 1)" }
+            } }
+        }
+        Mock Expand-IntuneWin32AppCompressedFile {
+            $Directory = Join-Path $TestDrive "expanded$script:Sequence"
+            New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+            $Path = Join-Path $Directory "content.bin"
+            [IO.File]::WriteAllBytes($Path, [byte[]](1..$script:Sequence))
+            return $Path
+        }
+        Mock Invoke-MSGraphOperation {
+            if ($Resource -eq "deviceAppManagement/mobileApps" -and $Post) {
+                $script:Sequence++
+                return [pscustomobject]@{ id = "app$script:Sequence"; '@odata.type' = '#microsoft.graph.win32LobApp' }
+            }
+            if ($Resource -match '/contentVersions$') { return [pscustomobject]@{ id = "$script:Sequence" } }
+            if ($Resource -match '/files$') {
+                $script:FileBodies += [pscustomobject]@{ Resource = $Resource; Data = ($Body | ConvertFrom-Json) }
+                return [pscustomobject]@{ id = "file$script:Sequence" }
+            }
+            if ($Resource -match '/commit$') { $script:Commits += [pscustomobject]@{ Resource = $Resource; Data = ($Body | ConvertFrom-Json) } }
+            if ($Get) { return [pscustomobject]@{ id = "app$script:Sequence" } }
+        }
+        Mock Wait-IntuneWin32AppFileProcessing {
+            if ($Stage -eq 'AzureStorageUriRequest') { return [pscustomobject]@{ azureStorageUri = "sas-for-$Resource" } }
+            return [pscustomobject]@{ uploadState = 'commitFileSuccess' }
+        }
+        Mock Invoke-AzureCopyUtility {
+            $script:Uploads += [pscustomobject]@{ Resource = $Resource; Uri = $StorageUri; Size = (Get-Item -LiteralPath $FilePath).Length }
+        }
+        $Parameters = @{ FilePath = $script:Package; DisplayName = 'app'; Description = 'app'; Publisher = 'app'; InstallCommandLine = 'install'; UninstallCommandLine = 'uninstall'; InstallExperience = 'system'; RestartBehavior = 'suppress'; DetectionRule = @([ordered]@{ test = 'value' }); UseAzCopy = $true }
+        $null = Add-IntuneWin32App @Parameters
+        $null = Add-IntuneWin32App @Parameters
+        $script:Uploads.Count | Should Be 2
+        foreach ($Index in 0..1) {
+            $Number = $Index + 1
+            $Expected = "deviceAppManagement/mobileApps/app$Number/microsoft.graph.win32LobApp/contentVersions/$Number/files/file$Number"
+            $script:Uploads[$Index].Resource | Should Be $Expected
+            $script:Uploads[$Index].Uri | Should Be "sas-for-$Expected"
+            $script:Uploads[$Index].Size | Should Be $Number
+            $script:FileBodies[$Index].Data.sizeEncrypted | Should Be $Number
+            $script:Commits[$Index].Resource | Should Be "$Expected/commit"
+            $script:Commits[$Index].Data.fileEncryptionInfo.encryptionKey | Should Be "key$Number"
+        }
     }
 }
 
