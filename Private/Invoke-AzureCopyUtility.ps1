@@ -62,7 +62,8 @@ function Get-AzCopyFailureSignals {
 
     $Signals = [ordered]@{
         httpStatus = "None"; errorCode = "Unknown"; failedPhase = "Unknown"
-        sasExpiryMinutesRemaining = "Unknown"; destHostKind = "Unknown"
+        sasExpiryMinutesRemaining = "Unknown"; sasStartOffsetSeconds = "Unknown"
+        authDetail = "Unknown"; destHostKind = "Unknown"
     }
     $Codes = @("AuthenticationFailed", "AuthorizationFailure", "AuthorizationPermissionMismatch",
         "AuthorizationSourceIPMismatch", "ServerBusy", "InternalError", "OperationTimedOut",
@@ -71,7 +72,18 @@ function Get-AzCopyFailureSignals {
         "InvalidInput", "InvalidQueryParameterValue", "InvalidUri", "SasTokenExpired",
         "NetworkError", "DnsFailure", "TlsFailure", "Timeout")
     $ExplicitErrorCode = $false
+    $InAuthenticationDetail = $false
+    $TimeFrameDetail = $false
     foreach ($Line in $Lines) {
+        if ($Line -match '(?i)AuthenticationErrorDetail') { $InAuthenticationDetail = $true }
+        if ($InAuthenticationDetail -and $Signals.authDetail -eq "Unknown") {
+            if ($Line -match '(?i)not valid in the specified time frame') { $TimeFrameDetail = $true }
+            if ($Line -match '(?i)signature (?:did not|does not) match|signature mismatch|MAC signature.*not (?:the )?same') { $Signals.authDetail = "SignatureMismatch" }
+            elseif ($Line -match '(?i)not yet valid|not valid yet|not valid before|start time.*(?:future|after.*current)') { $Signals.authDetail = "StartTimeInFuture" }
+            elseif ($Line -match '(?i)\bexpired\b|(?:expiry|expiration).*before.*current') { $Signals.authDetail = "Expired" }
+            elseif ($Line -match '(?i)no authentication information') { $Signals.authDetail = "NoAuthenticationInformation" }
+        }
+        if ($Line -match '(?i)</AuthenticationErrorDetail>' -or ($Line -match '(?i)AuthenticationErrorDetail' -and $Line -notmatch '(?i)<AuthenticationErrorDetail>')) { $InAuthenticationDetail = $false }
         if ($Line -match '(?i)\b(?:RESPONSE\s+Status|Status\s+Code)\s*[:=]\s*([1-5][0-9]{2})\b') {
             $Code = $Matches[1]
             if ($Signals.httpStatus -eq "None" -or ([int]$Signals.httpStatus -lt 400 -and [int]$Code -ge 400)) {
@@ -104,17 +116,34 @@ function Get-AzCopyFailureSignals {
         $Uri = [uri]$StorageUri
         if ($Uri.IsAbsoluteUri -and $Uri.Host) {
             $Signals.destHostKind = if ($Uri.Host.EndsWith(".blob.core.windows.net", [StringComparison]::OrdinalIgnoreCase)) { "blob.core.windows.net" } else { "other" }
-            $ExpiryValues = @($Uri.Query.TrimStart('?').Split('&') | Where-Object { $_ -match '(?i)^se=' })
-            if ($ExpiryValues.Count -eq 1) {
-                $Expiry = [DateTimeOffset]::MinValue
-                $Value = [uri]::UnescapeDataString($ExpiryValues[0].Substring(3))
-                if ([DateTimeOffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$Expiry)) {
-                    $Signals.sasExpiryMinutesRemaining = [string][long][Math]::Floor(($Expiry.ToUniversalTime() - [DateTimeOffset]::UtcNow).TotalMinutes)
+            $Parameters = @{ se = @(); st = @() }
+            foreach ($Part in $Uri.Query.TrimStart('?').Split('&')) {
+                $Separator = $Part.IndexOf('=')
+                if ($Separator -lt 0) { continue }
+                $Name = [uri]::UnescapeDataString($Part.Substring(0, $Separator)).ToLowerInvariant()
+                if ($Parameters.ContainsKey($Name)) {
+                    $Parameters[$Name] += $Part.Substring($Separator + 1)
+                }
+            }
+            $Now = [DateTimeOffset]::UtcNow
+            foreach ($Name in @("se", "st")) {
+                if ($Parameters[$Name].Count -ne 1) { continue }
+                $Value = [uri]::UnescapeDataString($Parameters[$Name][0])
+                if ($Value -match '%[0-9A-Fa-f]{2}') { $Value = [uri]::UnescapeDataString($Value) }
+                $Date = [DateTimeOffset]::MinValue
+                if ([DateTimeOffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$Date)) {
+                    $Difference = $Date.ToUniversalTime() - $Now
+                    if ($Name -eq "se") { $Signals.sasExpiryMinutesRemaining = [string][long][Math]::Floor($Difference.TotalMinutes) }
+                    else { $Signals.sasStartOffsetSeconds = [string][long][Math]::Floor($Difference.TotalSeconds) }
                 }
             }
         }
     }
     catch { }
+    if ($TimeFrameDetail -and $Signals.authDetail -eq "Unknown") {
+        if ($Signals.sasStartOffsetSeconds -ne "Unknown" -and [long]$Signals.sasStartOffsetSeconds -gt 0) { $Signals.authDetail = "StartTimeInFuture" }
+        elseif ($Signals.sasExpiryMinutesRemaining -ne "Unknown" -and [long]$Signals.sasExpiryMinutesRemaining -lt 0) { $Signals.authDetail = "Expired" }
+    }
     try {
         $Item = Get-Item -LiteralPath $FilePath -ErrorAction Stop
         if (-not $Item.PSIsContainer -and $Item.Length -ge 0) { $Signals.fileSizeBytes = [string]$Item.Length }
@@ -148,7 +177,8 @@ function Test-AzCopyDiagnosticRecord {
             "httpStatus" { if ($Value -notmatch '^(?:None|[1-5][0-9]{2})$') { return $false } }
             "errorCode" { if ($Value -cnotin @("AuthenticationFailed", "AuthorizationFailure", "AuthorizationPermissionMismatch", "AuthorizationSourceIPMismatch", "ServerBusy", "InternalError", "OperationTimedOut", "BlobAlreadyExists", "ContainerNotFound", "ContainerBeingDeleted", "ResourceNotFound", "ConditionNotMet", "RequestBodyTooLarge", "InvalidBlobOrBlock", "InvalidHeaderValue", "InvalidInput", "InvalidQueryParameterValue", "InvalidUri", "SasTokenExpired", "NetworkError", "DnsFailure", "TlsFailure", "Timeout", "Unknown")) { return $false } }
             "failedPhase" { if ($Value -cnotin @("Scan", "Enumerate", "Upload", "Finalize", "Unknown")) { return $false } }
-            "sasExpiryMinutesRemaining" { if ($Value -notmatch '^(?:-?\d+|Unknown)$') { return $false } }
+            { $_ -in @("sasExpiryMinutesRemaining", "sasStartOffsetSeconds") } { if ($Value -notmatch '^(?:-?\d+|Unknown)$') { return $false } }
+            "authDetail" { if ($Value -cnotin @("SignatureMismatch", "StartTimeInFuture", "Expired", "NoAuthenticationInformation", "Unknown")) { return $false } }
             "fileSizeBytes" { if ($Value -notmatch '^\d+$') { return $false } }
             "destHostKind" { if ($Value -cnotin @("blob.core.windows.net", "other", "Unknown")) { return $false } }
             default { return $false }
@@ -158,6 +188,66 @@ function Test-AzCopyDiagnosticRecord {
 }
 
 function Invoke-AzureCopyUtility {
+    [CmdletBinding()]
+    param(
+        [parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$StorageUri,
+
+        [parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$FilePath,
+
+        [parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Resource,
+
+        [parameter(Mandatory = $true)]
+        [ValidateSet("Hidden", "NoNewWindow")]
+        [string]$WindowStyle
+    )
+
+    $BackoffSeconds = @(5, 15, 30, 60)
+    for ($Attempt = 1; $Attempt -le 5; $Attempt++) {
+        try {
+            Invoke-AzureCopyUtilityAttempt -StorageUri $StorageUri -FilePath $FilePath -Resource $Resource -WindowStyle $WindowStyle -ErrorAction Stop
+            $Signals = Get-AzCopyFailureSignals -Lines @() -StorageUri $StorageUri -FilePath $FilePath
+            Write-Verbose -Message "AzCopyAttempt; attempt=$Attempt; httpStatus=None; errorCode=Unknown; authDetail=Unknown; sasStartOffsetSeconds=$($Signals.sasStartOffsetSeconds)"
+            return
+        }
+        catch {
+            $Message = $_.Exception.Message
+            if (-not (Test-AzCopyDiagnosticRecord -Message $Message)) {
+                $Message = "AzCopyDiagnostics; status=Unknown; category=ProcessError"
+            }
+            $Values = @{ httpStatus = "None"; errorCode = "Unknown"; authDetail = "Unknown"; sasStartOffsetSeconds = "Unknown" }
+            foreach ($Field in $Message.Substring("AzCopyDiagnostics; ".Length).Split(@("; "), [System.StringSplitOptions]::None)) {
+                if ($Field -match '^([a-zA-Z]+)=(.*)$' -and $Values.ContainsKey($Matches[1])) { $Values[$Matches[1]] = $Matches[2] }
+            }
+            Write-Verbose -Message "AzCopyAttempt; attempt=$Attempt; httpStatus=$($Values.httpStatus); errorCode=$($Values.errorCode); authDetail=$($Values.authDetail); sasStartOffsetSeconds=$($Values.sasStartOffsetSeconds)"
+            if ($Attempt -eq 5 -or $Values.httpStatus -ne "403" -or $Values.errorCode -cne "AuthenticationFailed") { throw $Message }
+            Start-Sleep -Seconds $BackoffSeconds[$Attempt - 1]
+            try {
+                $FreshUri = Invoke-AzureStorageBlobUploadRenew -Resource $Resource -ErrorAction Stop
+                $Previous = [uri]$StorageUri
+                $Fresh = [uri]$FreshUri
+                if ([string]::IsNullOrWhiteSpace($FreshUri) -or -not $Previous.IsAbsoluteUri -or -not $Fresh.IsAbsoluteUri -or
+                    $FreshUri -ceq $StorageUri -or $Fresh.Scheme -ne "https" -or $Fresh.Host -ine $Previous.Host -or
+                    $Fresh.Port -ne $Previous.Port -or $Fresh.AbsolutePath -cne $Previous.AbsolutePath) {
+                    throw "Invalid renewed URI"
+                }
+                $StorageUri = $FreshUri
+            }
+            catch {
+                $RenewalFailure = "AzCopyDiagnostics; status=Failed; category=RenewalFailed"
+                Write-Verbose -Message $RenewalFailure
+                throw $RenewalFailure
+            }
+        }
+    }
+}
+
+function Invoke-AzureCopyUtilityAttempt {
     <#
     .SYNOPSIS
         Upload an encrypted content file using AzCopy.
@@ -213,6 +303,7 @@ function Invoke-AzureCopyUtility {
             $AzCopyDirectory = Join-Path $CacheDirectory $CacheName
             Move-Item -LiteralPath $ExtractedDirectory -Destination $AzCopyDirectory -ErrorAction Stop
         }
+
         $AzCopyPath = Join-Path $AzCopyDirectory "AzCopy.exe"
         $RuntimeDetails = Get-AzCopyRuntimeDiagnostics -AzCopyPath $AzCopyPath
         $OutputPath = [System.IO.Path]::GetTempFileName()
@@ -301,6 +392,7 @@ function Invoke-AzureCopyUtility {
         foreach ($CapturePath in @($ErrorPath, $OutputPath)) {
             if ($CapturePath -and (Test-Path -LiteralPath $CapturePath -PathType Leaf)) {
                 try {
+                    $DetailPending = 0
                     foreach ($Line in [System.IO.File]::ReadLines($CapturePath)) {
                         if ([string]::IsNullOrWhiteSpace($Line)) { continue }
                         $Candidate = $Line.Substring(0, [Math]::Min(8192, $Line.Length))
@@ -331,9 +423,11 @@ function Invoke-AzureCopyUtility {
                             }
                         }
                         catch { }
-                        if ($SignalLines.Count -lt 128 -and $Candidate -and $Candidate -match '(?i)status|code|error|fail|ERR|timeout|timed out|dns|tls') {
+                        if ($Candidate -match '(?i)<AuthenticationErrorDetail>' -and $Candidate -notmatch '(?i)</AuthenticationErrorDetail>') { $DetailPending = 3 }
+                        if ($SignalLines.Count -lt 128 -and $Candidate -and ($DetailPending -gt 0 -or $Candidate -match '(?i)status|code|error|fail|ERR|timeout|timed out|dns|tls')) {
                             $SignalLines.Add($Candidate.Substring(0, [Math]::Min(8192, $Candidate.Length)))
                         }
+                        if ($DetailPending -gt 0) { $DetailPending-- }
                     }
                 }
                 catch { }
@@ -344,11 +438,14 @@ function Invoke-AzureCopyUtility {
             $JobLogPath = Join-Path $LogDirectory ($JobId + ".log")
             try {
                 if (Test-Path -LiteralPath $JobLogPath -PathType Leaf) {
+                    $DetailPending = 0
                     foreach ($Line in [System.IO.File]::ReadLines($JobLogPath)) {
                         if ($SignalLines.Count -ge 256) { break }
-                        if ($Line -match '(?i)status|code|error|fail|ERR|timeout|timed out|dns|tls') {
+                        if ($Line -match '(?i)<AuthenticationErrorDetail>' -and $Line -notmatch '(?i)</AuthenticationErrorDetail>') { $DetailPending = 3 }
+                        if ($DetailPending -gt 0 -or $Line -match '(?i)status|code|error|fail|ERR|timeout|timed out|dns|tls') {
                             $SignalLines.Add($Line.Substring(0, [Math]::Min(8192, $Line.Length)))
                         }
+                        if ($DetailPending -gt 0) { $DetailPending-- }
                     }
                 }
             }
