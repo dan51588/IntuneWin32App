@@ -27,11 +27,20 @@ function Wait-IntuneWin32AppFileProcessing {
     
     # Initialize poll counter for progressive backoff
     $PollCount = 0
+    $Timer = [System.Diagnostics.Stopwatch]::StartNew()
     
     do {
-        $GraphRequest = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource $Resource
+        try {
+            $GraphRequest = Invoke-MSGraphOperation -Get -APIVersion "Beta" -Resource $Resource -WarningAction SilentlyContinue -ErrorAction Stop
+        }
+        catch {
+            throw (Get-IntuneWin32AppContentFailure -Resource $Resource -Reason "StatusRequestFailed")
+        }
         switch ($GraphRequest.uploadState) {
             "$($Stage)Pending" {
+                if ($Timer.Elapsed.TotalMinutes -ge 15) {
+                    throw (Get-IntuneWin32AppContentFailure -Resource $Resource -State $GraphRequest.uploadState -Reason "PollingTimeout")
+                }
                 $PollCount++
                 
                 # Progressive backoff: 1s for first 5 polls, 3s for next 10 polls, 5s thereafter
@@ -49,12 +58,16 @@ function Wait-IntuneWin32AppFileProcessing {
                 Start-Sleep -Seconds $WaitSeconds
             }
             "$($Stage)Failed" {
-                Write-Warning -Message "Intune service request for operation '$($Stage)' failed"
-                return $GraphRequest
+                throw (Get-IntuneWin32AppContentFailure -Resource $Resource -State $GraphRequest.uploadState -Reason "ServiceFailed")
             }
             "$($Stage)TimedOut" {
-                Write-Warning -Message "Intune service request for operation '$($Stage)' timed out"
-                return $GraphRequest
+                throw (Get-IntuneWin32AppContentFailure -Resource $Resource -State $GraphRequest.uploadState -Reason "ServiceTimedOut")
+            }
+            "$($Stage)Success" {
+                break
+            }
+            default {
+                throw (Get-IntuneWin32AppContentFailure -Resource $Resource -Reason "UnexpectedState")
             }
         }
     }

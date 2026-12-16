@@ -46,7 +46,6 @@ function Invoke-AzureStorageBlobUploadChunk {
         $WebResponse = Invoke-WebRequest $Uri -Method "Put" -Headers $Headers -Body $EncodedBytes -UseBasicParsing -ErrorAction Stop
         return $WebResponse
     } catch {
-        Write-Warning -Message "Failed to upload chunk to Azure Storage blob. Error message: $($_.Exception.Message)"
-        throw $_
+        throw "Failed to upload chunk to Azure Storage blob."
     }
 }

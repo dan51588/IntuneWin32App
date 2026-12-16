@@ -48,114 +48,116 @@ function Invoke-AzureStorageBlobUpload {
     # Find the file size and open the file
     $FileSize = (Get-Item -Path $FilePath).Length
     $ChunkCount = [System.Math]::Ceiling($FileSize / $ChunkSizeInBytes)
-    $BinaryReader = New-Object -TypeName System.IO.BinaryReader([System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite))
+    if ($FileSize -le 0) { throw "Cannot upload an empty content file." }
+    $BinaryReader = New-Object -TypeName System.IO.BinaryReader([System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read))
     $Position = $BinaryReader.BaseStream.Seek(0, [System.IO.SeekOrigin]::Begin)
 
-    # Upload each chunk and check whether a SAS URI renewal is required after each chunk is uploaded and renew if needed
-    $ChunkIDs = @()
-    for ($Chunk = 0; $Chunk -lt $ChunkCount; $Chunk++) {
-        Write-Verbose -Message "SAS Uri renewal timer has elapsed for: $($SASRenewalTimer.Elapsed.Minutes) minute $($SASRenewalTimer.Elapsed.Seconds) seconds"
+    try {
+        # Upload each chunk and check whether a SAS URI renewal is required after each chunk is uploaded and renew if needed
+        $ChunkIDs = @()
+        for ($Chunk = 0; $Chunk -lt $ChunkCount; $Chunk++) {
+            Write-Verbose -Message "SAS Uri renewal timer has elapsed for: $($SASRenewalTimer.Elapsed.Minutes) minute $($SASRenewalTimer.Elapsed.Seconds) seconds"
 
-        # Convert ExpiresOn to DateTimeOffset in UTC
-        $ExpiresOnUTC = [DateTimeOffset]::Parse(
-            $Global:AccessToken.ExpiresOn.ToString(),
-            [System.Globalization.CultureInfo]::InvariantCulture,
-            [System.Globalization.DateTimeStyles]::AssumeUniversal
-            ).ToUniversalTime()
+            # Convert ExpiresOn to DateTimeOffset in UTC
+            $ExpiresOnUTC = [DateTimeOffset]::Parse(
+                $Global:AccessToken.ExpiresOn.ToString(),
+                [System.Globalization.CultureInfo]::InvariantCulture,
+                [System.Globalization.DateTimeStyles]::AssumeUniversal
+                ).ToUniversalTime()
 
-        # Get the current UTC time as DateTimeOffset
-        $UTCDateTime = [DateTimeOffset]::UtcNow
+            # Get the current UTC time as DateTimeOffset
+            $UTCDateTime = [DateTimeOffset]::UtcNow
 
-        # Calculate the TimeSpan between expiration and current time
-        $TimeSpan = $ExpiresOnUTC - $UTCDateTime
+            # Calculate the TimeSpan between expiration and current time
+            $TimeSpan = $ExpiresOnUTC - $UTCDateTime
 
-        # Calculate the token expiration time in minutes
-        $TokenExpireMinutes = [System.Math]::Round($TimeSpan.TotalMinutes)
+            # Calculate the token expiration time in minutes
+            $TokenExpireMinutes = [System.Math]::Round($TimeSpan.TotalMinutes)
 
-        # Determine if refresh of access token is required when expiration count is less than or equal to minimum age
-        if ($TokenExpireMinutes -le 10) {
-            Write-Verbose -Message "Existing token found but is soon about to expire, refreshing token"
-            Connect-MSIntuneGraph -TenantID $Global:AccessTokenTenantID -Refresh
+            # Determine if refresh of access token is required when expiration count is less than or equal to minimum age
+            if ($TokenExpireMinutes -le 10) {
+                Write-Verbose -Message "Existing token found but is soon about to expire, refreshing token"
+                Connect-MSIntuneGraph -TenantID $Global:AccessTokenTenantID -Refresh
+            }
+
+            # Convert and calculate required chunk elements for content upload
+            $ChunkID = [System.Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes($Chunk.ToString("0000")))
+            $ChunkIDs += $ChunkID
+            $Start = $Chunk * $ChunkSizeInBytes
+            $Length = [System.Math]::Min($ChunkSizeInBytes, $FileSize - $Start)
+            $Bytes = $BinaryReader.ReadBytes($Length)
+            if ($Bytes.Length -ne $Length) { throw "Content file changed while uploading." }
+
+            # Increment chunk to get the current chunk
+            $CurrentChunk = $Chunk + 1
+
+            Write-Progress -Activity "Uploading file to Azure Storage blob" -Status "Uploading chunk $($CurrentChunk) of $($ChunkCount)" -PercentComplete ($CurrentChunk / $ChunkCount * 100)
+            Write-Verbose -Message "Uploading file to Azure Storage blob, processing chunk '$($CurrentChunk)' of '$($ChunkCount)'"
+
+            $UploadSuccess = $false
+            $RetryCount = 8
+            $RetryDelayRange = @{ Min = 7; Max = 30 }
+            for ($i = 0; $i -lt $RetryCount; $i++) {
+                try {
+                    $UploadResponse = Invoke-AzureStorageBlobUploadChunk -StorageUri $StorageUri -ChunkID $ChunkID -Bytes $Bytes -ErrorAction Stop
+                    $UploadSuccess = $true
+                    break
+                } catch {
+                    $RetryDelay = Get-Random -Minimum $RetryDelayRange.Min -Maximum $RetryDelayRange.Max
+                    Write-Warning "Failed to upload chunk [$($CurrentChunk)] of [$($ChunkCount)]. Attempt [$($i + 1)] of [$RetryCount]. Retrying in [$RetryDelay] seconds."
+                    Start-Sleep -Seconds $RetryDelay
+                    Write-Warning "Retrying upload of chunk [$($CurrentChunk)] of [$($ChunkCount)]"
+                }
+            }
+
+            if (-not $UploadSuccess) {
+                throw "Failed to upload chunk after [$RetryCount] attempts. Aborting upload."
+            }
+
+            if (($CurrentChunk -lt $ChunkCount) -and ($SASRenewalTimer.ElapsedMilliseconds -ge 450000)) {
+                Write-Verbose -Message "SAS Uri renewal is required, attempting to renew"
+                try {
+                    $RenewedSASUri = Invoke-AzureStorageBlobUploadRenew -Resource $Resource
+                    if ($null -ne $RenewedSASUri) {
+                        $StorageUri = $RenewedSASUri
+                        $SASRenewalTimer.Restart()
+                    } else {
+                        Write-Warning "SAS Uri renewal failed, continuing with existing Uri"
+                    }
+                } catch {
+                    Write-Warning "SAS Uri renewal attempt failed. Continuing with existing Uri."
+                }
+            }
         }
 
-        # Convert and calculate required chunk elements for content upload
-        $ChunkID = [System.Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes($Chunk.ToString("0000")))
-        $ChunkIDs += $ChunkID
-        $Start = $Chunk * $ChunkSizeInBytes
-        $Length = [System.Math]::Min($ChunkSizeInBytes, $FileSize - $Start)
-        $Bytes = $BinaryReader.ReadBytes($Length)
+        # Stop timer
+        $SASRenewalTimer.Stop()
 
-        # Increment chunk to get the current chunk
-        $CurrentChunk = $Chunk + 1
+        # Complete write status progress bar
+        Write-Progress -Completed -Activity "Uploading File to Azure Storage blob"
 
-        Write-Progress -Activity "Uploading file to Azure Storage blob" -Status "Uploading chunk $($CurrentChunk) of $($ChunkCount)" -PercentComplete ($CurrentChunk / $ChunkCount * 100)
-        Write-Verbose -Message "Uploading file to Azure Storage blob, processing chunk '$($CurrentChunk)' of '$($ChunkCount)'"
-
-        $UploadSuccess = $false
+        # Finalize the upload of the content file to Azure Storage blob
+        $FinalizeSuccess = $false
         $RetryCount = 8
         $RetryDelayRange = @{ Min = 7; Max = 30 }
         for ($i = 0; $i -lt $RetryCount; $i++) {
             try {
-                $UploadResponse = Invoke-AzureStorageBlobUploadChunk -StorageUri $StorageUri -ChunkID $ChunkID -Bytes $Bytes
-                $UploadSuccess = $true
+                $null = Invoke-AzureStorageBlobUploadFinalize -StorageUri $StorageUri -ChunkID $ChunkIDs -ErrorAction Stop
+                $FinalizeSuccess = $true
                 break
             } catch {
                 $RetryDelay = Get-Random -Minimum $RetryDelayRange.Min -Maximum $RetryDelayRange.Max
-                Write-Warning "Failed to upload chunk [$($CurrentChunk)] of [$($ChunkCount)]. Attempt [$($i + 1)] of [$RetryCount]. Retrying in [$RetryDelay] seconds. Error: $_"
+                Write-Warning "Failed to finalize Azure Storage blob upload. Attempt [$($i + 1)] of [$RetryCount]. Retrying in [$RetryDelay] seconds."
                 Start-Sleep -Seconds $RetryDelay
-                Write-Warning "Retrying upload of chunk [$($CurrentChunk)] of [$($ChunkCount)]"
             }
         }
 
-        if (-not $UploadSuccess) {
-            Write-Error "Failed to upload chunk after [$RetryCount] attempts. Aborting upload."
-            return
-        }
-
-        if (($CurrentChunk -lt $ChunkCount) -and ($SASRenewalTimer.ElapsedMilliseconds -ge 450000)) {
-            Write-Verbose -Message "SAS Uri renewal is required, attempting to renew"
-            try {
-                $RenewedSASUri = Invoke-AzureStorageBlobUploadRenew -Resource $Resource
-                if ($null -ne $RenewedSASUri) {
-                    $StorageUri = $RenewedSASUri
-                    $SASRenewalTimer.Restart()
-                } else {
-                    Write-Warning "SAS Uri renewal failed, continuing with existing Uri"
-                }
-            } catch {
-                Write-Warning "SAS Uri renewal attempt failed with error: $_. Continuing with existing Uri."
-            }
+        if (-not $FinalizeSuccess) {
+            throw "Failed to finalize upload after [$RetryCount] attempts. Aborting upload."
         }
     }
-
-    # Stop timer
-    $SASRenewalTimer.Stop()
-
-    # Complete write status progress bar
-    Write-Progress -Completed -Activity "Uploading File to Azure Storage blob"
-
-    # Finalize the upload of the content file to Azure Storage blob
-    $FinalizeSuccess = $false
-    $RetryCount = 8
-    $RetryDelayRange = @{ Min = 7; Max = 30 }
-    for ($i = 0; $i -lt $RetryCount; $i++) {
-        try {
-            Invoke-AzureStorageBlobUploadFinalize -StorageUri $StorageUri -ChunkID $ChunkIDs
-            $FinalizeSuccess = $true
-            break
-        } catch {
-            $RetryDelay = Get-Random -Minimum $RetryDelayRange.Min -Maximum $RetryDelayRange.Max
-            Write-Warning "Failed to finalize Azure Storage blob upload. Attempt [$($i + 1)] of [$RetryCount]. Retrying in [$RetryDelay] seconds. Error: $_"
-            Start-Sleep -Seconds $RetryDelay
-        }
+    finally {
+        $SASRenewalTimer.Stop()
+        $BinaryReader.Dispose()
     }
-
-    if (-not $FinalizeSuccess) {
-        Write-Error "Failed to finalize upload after [$RetryCount] attempts. Aborting upload."
-        return
-    }
-
-    # Close and dispose binary reader object
-    $BinaryReader.Close()
-    $BinaryReader.Dispose()
 }
